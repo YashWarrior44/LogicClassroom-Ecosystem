@@ -42,7 +42,8 @@ from ui.util.audio import click_sound
 from ui.theme.theme_manager import theme_mgr
 from ui.util.input_calibration import (
     TouchSample, ContactProfile, PalmProfile, summarize, reject_outliers,
-    sources_of, SOURCE_TOUCH, SOURCE_TABLET, SOURCE_MOUSE,
+    sources_of, SOURCE_TOUCH, SOURCE_TABLET, SOURCE_PEN_ERASER,
+    SOURCE_MOUSE,
     SOURCELESS_GEOMETRY,
 )
 
@@ -50,6 +51,7 @@ from ui.util.input_calibration import (
 SOURCE_LABELS = {
     SOURCE_TOUCH:  "touch",
     SOURCE_TABLET: "pen / tablet",
+    SOURCE_PEN_ERASER: "pen eraser",
     SOURCE_MOUSE:  "mouse click",
 }
 
@@ -214,10 +216,22 @@ class _CaptureArea(QFrame):
         record — and we do not invent one. The sample's value is its SOURCE:
         it proves this tip is identified by input family, which is a stronger
         and more stable discriminator than a size the hardware won't report.
+
+        WHICH END of the pen is part of that source. The digitizer says
+        whether a contact is its tip or its eraser, and boards use the second
+        for anything big and blunt — the back tip, or a whole palm. Recording
+        both as "tablet" threw away the one thing that told them apart.
+
+        A tip counts when it lands. A palm counts when it LIFTS, as it does
+        on the touch path: it settles in stages, and each stage can land
+        again.
         """
         from PySide6.QtCore import QEvent as _QEvent
-        if ev.type() == _QEvent.TabletPress:
+        from PySide6.QtGui import QPointingDevice
+        when = _QEvent.TabletRelease if self._palm_mode else _QEvent.TabletPress
+        if ev.type() == when:
             self._saw_real_touch = True
+            eraser = ev.pointerType() == QPointingDevice.PointerType.Eraser
             try:
                 pressure = float(ev.pressure())
             except Exception:
@@ -225,7 +239,8 @@ class _CaptureArea(QFrame):
             self._on_sample(TouchSample(
                 area=0.0, width=0.0, height=0.0,
                 pressure=pressure if pressure and pressure > 0 else None,
-                touch_points=1, source=SOURCE_TABLET,
+                touch_points=1,
+                source=SOURCE_PEN_ERASER if eraser else SOURCE_TABLET,
             ))
         ev.accept()
 
@@ -721,8 +736,11 @@ class CalibrationDialog(QDialog):
         # The back tip and the palm are separated purely by size, so a
         # source-only profile is useless for them. The FRONT tip is exempt:
         # on an IR frame it arrives as a pen event with no ellipse at all,
-        # and its input family identifies it perfectly well on its own.
-        needs_area = self._config.kind in ("eraser", "palm")
+        # and its input family identifies it perfectly well on its own. So is
+        # anything the board itself calls the pen's ERASER: that is a name no
+        # tip shares, which is better than any size.
+        needs_area = (self._config.kind in ("eraser", "palm")
+                      and source != SOURCE_PEN_ERASER)
         if needs_area and not profile.has_area:
             self._fail(
                 f"Your board reported these as {source_label} input with no "
@@ -777,8 +795,14 @@ class CalibrationDialog(QDialog):
             return None
         other = (cal.palm_profile if self._config.kind == "eraser"
                  else cal.eraser_profile)
-        if not (other.calibrated and other.median_area > 0):
-            return None
+        if (other.calibrated and profile.source == SOURCE_PEN_ERASER
+                and other.source == SOURCE_PEN_ERASER):
+            return ("Your board reports both your palm and the stylus back "
+                    "tip as the pen's eraser, so there's no way to tell them "
+                    "apart. Keep whichever one you need more.")
+        if not (other.calibrated and other.median_area > 0
+                and profile.median_area > 0):
+            return None                 # told apart by family, not by size
         mine = profile.median_area
         theirs = other.median_area
         back, palm = ((mine, theirs) if self._config.kind == "eraser"

@@ -14,9 +14,10 @@ eraser_panel.py — the Eraser popover: Simple, Object and Lasso.
     └──────────────────────────────────────────────────┘
 
 The same family as the Drawing Tool panel (pen_panel.py): the modes stacked
-on the left, everything about the chosen mode on the right, the right column
-``_col_w()`` wide, and the two columns ending level — the tile side is worked
-out from the right column's real height.
+on the left, everything about the chosen mode on the right, the same overall
+width, and the two columns ending level. The mode buttons are perfect
+SQUARES: their side is worked out from the right column's real height, and
+the right column gives up whatever width that takes.
 
 THE PREVIEW IS TRUE SIZE. The ring is drawn at the diameter it will have on
 the board at 100 % zoom, and the preview is tall enough for the largest size
@@ -29,19 +30,21 @@ panel never moves under the stylus.
 """
 from __future__ import annotations
 
+import math
 from typing import Callable, Optional
 
-from PySide6.QtCore import QPoint, QPointF, QSize, Qt
-from PySide6.QtGui import QBrush, QColor, QPainter, QPainterPath, QPen, QPixmap
+from PySide6.QtCore import QPoint, QPointF, Qt
+from PySide6.QtGui import QColor, QPainter, QPainterPath, QPen, QPixmap
 from PySide6.QtWidgets import (QDialog, QHBoxLayout, QLabel, QStackedWidget,
                                QToolButton, QVBoxLayout, QWidget)
 
+from ui.canvas.canvas_widget import CanvasWidget
+from ui.panels.panel_parts import ToolTile
 from ui.panels.pen_panel import _col_w, _tile_w
 from ui.theme.theme_manager import theme_mgr
 from ui.util.aero import apply_aero, enable_shadow, prepare_aero_widget
 from ui.util.audio import click_sound
 from ui.util.circle_slider import CircleHandleSlider
-from ui.util.icon_loader import tool_icon
 from ui.util.scaling import UiScale
 
 __all__ = ["EraserPanel"]
@@ -65,10 +68,11 @@ _DESCRIPTIONS = {
               "it is erased in one go. Undo brings it all back.",
 }
 
+
 # The on-canvas rings — keep in step with CanvasWidget's eraser ring.
 _RING_PIXEL = QColor(154, 208, 255)
 _RING_OBJECT = QColor(255, 80, 80)
-_LASSO_RED = QColor(255, 90, 95)
+_LASSO_RED = QColor(*CanvasWidget.ERASE_COLOR)
 
 
 class EraserPanel(QDialog):
@@ -142,12 +146,7 @@ class EraserPanel(QDialog):
         left.setSpacing(gap)
         self._mode_btns: dict[str, QToolButton] = {}
         for mode, label, icon in _TILES:
-            b = QToolButton()
-            b.setText(label)
-            b.setToolButtonStyle(Qt.ToolButtonTextUnderIcon)
-            b.setIcon(tool_icon(icon, sc(36), t.text_primary))
-            b.setIconSize(QSize(sc(36), sc(36)))
-            b.setCursor(Qt.PointingHandCursor)
+            b = ToolTile(label, icon, icon_px=56, font_px=13)
             b.clicked.connect(lambda _c=False, mm=mode: self._set_mode(mm))
             self._mode_btns[mode] = b
             left.addWidget(b)
@@ -193,16 +192,19 @@ class EraserPanel(QDialog):
         lasso_page = QWidget()
         lp = QVBoxLayout(lasso_page)
         lp.setContentsMargins(0, 0, 0, 0)
-        lp.setSpacing(sc(4))
-        lp.addWidget(self._heading("LASSO"))
+        lp.setSpacing(0)
+        # On the line the size heading is on, in the other modes.
+        lasso_head = self._heading("LASSO")
+        lasso_head.setFixedHeight(head.sizeHint().height())
+        lp.addWidget(lasso_head)
         self._lasso_note = QLabel("No size to set — just draw a loop around "
                                   "what you want to erase.")
         self._lasso_note.setWordWrap(True)
         self._lasso_note.setStyleSheet(
             f"color: {t.text_primary}; font-size: {sc(12)}px; "
             f"font-weight: 600; background: transparent;")
-        lp.addWidget(self._lasso_note)
-        lp.addStretch(1)
+        self._lasso_note.setAlignment(Qt.AlignLeft | Qt.AlignVCenter)
+        lp.addWidget(self._lasso_note, 1)
         self._size_slot.addWidget(lasso_page)
         # Both pages share one height, so switching to Lasso cannot resize
         # the panel.
@@ -229,31 +231,47 @@ class EraserPanel(QDialog):
         self._mode_desc.setStyleSheet(
             f"color: {t.text_secondary}; font-size: {sc(11)}px; "
             f"background: transparent;")
-        # Room for the longest description, so the text never resizes it.
-        fm = self._mode_desc.fontMetrics()
-        longest = max(_DESCRIPTIONS.values(), key=len)
-        need = fm.boundingRect(0, 0, col_w, 1000, Qt.TextWordWrap, longest)
-        self._mode_desc.setFixedHeight(need.height() + sc(2))
         right.addWidget(self._mode_desc)
         body.addWidget(right_box, 0, Qt.AlignTop)
         lay.addLayout(body)
 
-        # ── level the two columns ────────────────────────────────────────
-        # The pen panel's tile width; the height from the right column, with
-        # the preview taking the rounding remainder so 3 tiles + 2 gaps ==
-        # the right column exactly.
-        right_box.adjustSize()
-        right_h = right_box.sizeHint().height()
-        th = (right_h - 2 * gap) // 3
-        left_h = 3 * th + 2 * gap
+        # ── square tiles, and two columns that end level ─────────────────
+        # Three SQUARES stacked are as tall as the right column when their
+        # side is a third of it. Wider than the pen panel's tiles, so the
+        # right column gives up the difference and the panel stays the pen
+        # panel's width. Narrower text may wrap onto another line and make
+        # the column taller, hence measured again until it agrees.
+        total = _tile_w() + col_w
+        side = _tile_w()
+        for _ in range(4):
+            self._set_right_width(total - side)
+            right_box.adjustSize()
+            right_h = right_box.sizeHint().height()
+            new = math.ceil((right_h - 2 * gap) / 3)
+            if new == side:
+                break
+            side = new
+        left_h = 3 * side + 2 * gap
         self._preview.setFixedHeight(self._preview_min_h + (left_h - right_h))
         for b in self._mode_btns.values():
-            b.setFixedSize(_tile_w(), th)
+            b.setFixedSize(side, side)
         right_box.setFixedHeight(left_h)
 
         outer = QVBoxLayout(self)
         outer.setContentsMargins(0, 0, 0, 0)
         outer.addWidget(container)
+
+    def _set_right_width(self, w: int) -> None:
+        """Every row of the right column, exactly ``w`` wide."""
+        self._slider.setFixedWidth(w)
+        self._size_slot.setFixedWidth(w)
+        self._preview.setFixedSize(w, self._preview_min_h)
+        self._mode_desc.setFixedWidth(w)
+        # Room for the longest description, so the text never resizes it.
+        fm = self._mode_desc.fontMetrics()
+        self._mode_desc.setFixedHeight(UiScale.px(2) + max(
+            fm.boundingRect(0, 0, w, 1000, Qt.TextWordWrap, s).height()
+            for s in _DESCRIPTIONS.values()))
 
     def _heading(self, text: str) -> QLabel:
         sc = UiScale.px
@@ -285,11 +303,8 @@ class EraserPanel(QDialog):
             b.setStyleSheet(f"""
                 QToolButton {{
                     background: {t.accent_selected_bg if on else t.tile_grad};
-                    color: {t.text_primary};
                     border: {2 if on else 1}px solid {t.accent if on else t.border};
                     border-radius: {sc(16)}px;
-                    font-size: {sc(11.5)}px; font-weight: 700;
-                    padding: {sc(8)}px {sc(4)}px {sc(6)}px {sc(4)}px;
                 }}
                 QToolButton:hover {{
                     background: {t.bg_tile_hover}; border: 2px solid {t.accent};
@@ -366,13 +381,10 @@ class EraserPanel(QDialog):
                 p.drawPath(squiggle(pw * 0.30, pw * 0.70, ph * 0.08))
                 loop = QPainterPath()
                 loop.addEllipse(QPointF(pw / 2, cy), pw * 0.30, ph * 0.26)
-                fill = QColor(_LASSO_RED)
-                fill.setAlpha(34)
-                p.setPen(Qt.NoPen)
-                p.setBrush(QBrush(fill))
-                p.drawPath(loop)
-                pen = QPen(_LASSO_RED, 2.4, Qt.DashLine)
-                pen.setDashPattern([5, 4])
+                # The line the canvas draws: see CanvasWidget._loop_pen.
+                pen = QPen(_LASSO_RED, UiScale.px(CanvasWidget._LOOP_PX),
+                           Qt.CustomDashLine, Qt.RoundCap)
+                pen.setDashPattern([2.0, 2.2])
                 p.setPen(pen)
                 p.setBrush(Qt.NoBrush)
                 p.drawPath(loop)

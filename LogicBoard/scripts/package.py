@@ -193,6 +193,7 @@ def main():
         "--hidden-import", "PySide6.QtGui",
         "--hidden-import", "PySide6.QtWidgets",
         "--hidden-import", "PySide6.QtSvg",
+        "--hidden-import", "PySide6.QtPdf",
         # NOT QtMultimedia: the click sound plays through winmm now (see
         # ui/util/audio.py), and QtMultimedia's FFmpeg backend was ~20 MB.
         "--hidden-import", "PySide6.QtNetwork",
@@ -267,13 +268,13 @@ def main():
         "--exclude-module", "PySide6.scripts",
         "--exclude-module", "PySide6.QtMultimedia",
         "--exclude-module", "PySide6.QtMultimediaWidgets",
-        "--exclude-module", "PySide6.QtPdf",
         "--exclude-module", "PySide6.QtPdfWidgets",
         "--exclude-module", "PySide6.QtOpenGL",
         "--exclude-module", "PySide6.QtOpenGLWidgets",
-        # Reached only through OPTIONAL imports in libraries we use —
-        # PyMuPDF's table extractor (pandas -> numpy) and fontTools' SVG
-        # subsetting (lxml). LogicBoard calls neither. ~35 MB together.
+        # The PDF engine before Qt's own. A build machine may still have it.
+        "--exclude-module", "fitz",
+        "--exclude-module", "pymupdf",
+        # Reached only through OPTIONAL imports in libraries we use.
         "--exclude-module", "numpy",
         "--exclude-module", "pandas",
         "--exclude-module", "lxml",

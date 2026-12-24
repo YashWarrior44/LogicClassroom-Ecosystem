@@ -123,6 +123,58 @@ def test_tapping_the_counter_opens_the_pages():
     assert hits == [1]
 
 
+# ── the toolbar round it ────────────────────────────────────────────────────
+
+def test_the_toolbar_stays_on_the_screen_whatever_the_page_count():
+    """The right-hand group grew to the right, off the screen, and stayed
+    that size when the count came down again."""
+    from ui.main_window import MainWindow
+    w = MainWindow()
+    w.resize(1920, 1080)
+    w.show()
+    right = w._toolbar.right
+
+    def edges():
+        for _ in range(5):
+            _app.processEvents()
+        g, at = right.geometry(), w.mapToGlobal(w.rect().topLeft()).x()
+        return g.left() - at, g.right() - at, g.width()
+    left0, end, width0 = edges()
+    assert end < 1920
+    for text, wider in (("01 / 1000", True), ("12345 / 99999", True),
+                        ("01 / 02", False)):
+        w._toolbar.set_page_text(text)
+        left, right_edge, width = edges()
+        assert right_edge == end, (text, right_edge, end)
+        assert width == right.sizeHint().width(), text
+        assert (width > width0) is wider, (text, width, width0)
+
+
+def test_every_shape_name_shows_whole_on_its_button():
+    """Not "Dou...ow": the font comes down, or the name takes two lines."""
+    from PySide6.QtGui import QFont
+    from ui.canvas.shape_geometry import LABELS
+    from ui.toolbar.tool_button import ToolButton
+    for scale in (0.6, 0.64, 0.85, 1.0, 1.5):
+        b = ToolButton("", "Shapes", checkable=True, icon_name="rect")
+        b.apply_scale(scale)
+        b.show()
+        for kind, label in LABELS.items():
+            b.set_tool_display_icon(kind, label)
+            lines = b._caption.split("\n")
+            assert " ".join(lines) == label
+            font = QFont(b.font())
+            font.setBold(True)
+            font.setPixelSize(b._caption_px)
+            fm = QFontMetrics(font)
+            for line in lines:
+                assert fm.horizontalAdvance(line) < b.width(), (scale, label)
+            # The icon ends above it and the last line ends on the tile.
+            assert b._last_line(b.height()) + 0.6 * b._caption_px <= b.height()
+            assert b._caption_top(b.height()) >= b.iconSize().height(), \
+                (scale, label)
+
+
 if __name__ == "__main__":
     failures = []
     for name, fn in sorted(globals().items()):

@@ -122,14 +122,15 @@ import math
 from typing import List, Optional, Sequence, Tuple
 
 from PySide6.QtCore import QPointF, Qt
-from PySide6.QtGui import QPainterPath, QPainterPathStroker, QPolygonF
+from PySide6.QtGui import (QImage, QPainter, QPainterPath,
+                           QPainterPathStroker, QPolygonF)
 
 __all__ = [
     "capsule_path", "build_eraser_path", "ink_outline_world", "stroke_outline",
     "subtract", "path_to_polygons", "path_area", "segment_hits_box",
     "EraserField", "surviving_runs", "runs_to_outline", "runs_are_faithful",
     "InkRegion", "ink_region_world", "runs_outline_parts", "parts_overlap",
-    "union_of", "ERASABLE_TYPES", "STROKE_TYPES",
+    "union_of", "ink_box", "trim_cut_ends", "ERASABLE_TYPES", "STROKE_TYPES",
 ]
 
 # Object types the pixel eraser may cut. Imported media is deliberately absent
@@ -137,9 +138,12 @@ __all__ = [
 # stray rub must never destroy a PPT slide).
 ERASABLE_TYPES = ("freehand", "highlighter", "polygon")
 
-# ...of those, the ones that are a centreline plus a size, and so can be put
-# back together as strokes instead of polygons.
-STROKE_TYPES = ("freehand", "highlighter")
+# ...of those, the one that can be put back together as strokes instead of
+# polygons, and up to what thickness (world px). A stroke can only end in a
+# round cap; on writing nobody can tell that from the eraser's curved bite, and
+# on a thick band anybody can.
+STROKE_TYPES = ("freehand",)
+STROKE_MAX_WIDTH = 12.0
 
 
 def capsule_path(ax: float, ay: float, bx: float, by: float,
@@ -660,6 +664,32 @@ def _as_fragment(path: QPainterPath) -> Optional[list]:
     return [path, r.left(), r.top(), r.right(), r.bottom()]
 
 
+def _pixels_apart(a: QPainterPath, b: QPainterPath) -> int:
+    """How many pixels two paths do not agree on, their edges aside."""
+    r = a.boundingRect().united(b.boundingRect()).adjusted(-2, -2, 2, 2)
+    s = min(1.0, 1400.0 / max(1.0, r.width(), r.height()))
+    im = QImage(max(1, int(r.width() * s) + 1), max(1, int(r.height() * s) + 1),
+                QImage.Format_RGB32)
+    im.fill(Qt.black)
+    p = QPainter(im)
+    p.scale(s, s)
+    p.translate(-r.left(), -r.top())
+    p.setPen(Qt.NoPen)
+    p.setBrush(Qt.white)
+    p.drawPath(a)
+    p.setCompositionMode(QPainter.CompositionMode_Difference)
+    p.drawPath(b)
+    p.end()
+    # An edge that lands one pixel over is a line one pixel wide. Half size,
+    # smoothed, only what is wider than that is still white.
+    # A multiple of four across: rows are padded to that, and the padding is
+    # whatever was in memory before.
+    im = im.scaled(max(4, im.width() // 8 * 4), max(1, im.height() // 2),
+                   Qt.IgnoreAspectRatio, Qt.SmoothTransformation)
+    grey = im.convertToFormat(QImage.Format_Grayscale8)
+    return int(4 * bytes(grey.constBits()).count(b"\xff") / (s * s))
+
+
 class InkRegion:
     """An object's painted region, held as small pieces the eraser can bite.
 
@@ -723,6 +753,38 @@ class InkRegion:
             # doesn't rebuild the same path every frame.
             return self.composite()
         return path
+
+    def merged(self) -> QPainterPath:
+        """``composite`` as one clean outline, pieces no longer overlapping.
+
+        ``simplified()`` is the tool for that and it cannot be trusted here.
+        The pieces of a thick stroke meet in circles that touch its edges
+        exactly, and now and then Qt takes such a touch for a crossing and
+        throws a stretch of ink away: in 300 random erases, ten times, once
+        49,000 px². So the answer is LOOKED AT — drawn, and compared with the
+        pieces drawn — and if it is wrong, asked for again with the pieces
+        moved apart by a hundredth of a pixel, which nobody can see and which
+        leaves nothing exactly touching."""
+        whole = self.composite()
+        best, least = QPainterPath(), None
+        for attempt in range(8):
+            if attempt == 0:
+                path = whole
+            else:
+                path = QPainterPath()
+                path.setFillRule(Qt.WindingFill)
+                for i, f in enumerate(self.frags):
+                    a = 2.399963 * (i + 1) * attempt        # the golden angle
+                    path.addPath(f[0].translated(
+                        0.008 * attempt * math.cos(a),
+                        0.008 * attempt * math.sin(a)))
+            out = path.simplified()
+            wrong = _pixels_apart(whole, out)
+            if least is None or wrong < least:
+                best, least = out, wrong
+            if least <= 24:
+                break
+        return best
 
     def subtract_capsule(self, seg) -> bool:
         """Bite one capsule out. True if any piece changed.
@@ -862,6 +924,45 @@ def ink_region_world(obj, *, to_world, transform_scale,
     return InkRegion([frag]) if frag is not None else None
 
 
+def ink_box(obj, transform_scale) -> Tuple[float, float, float, float]:
+    """World box of the ink an object PAINTS.
+
+    Not always the engine's box: a chisel stroke's allows for the nib above
+    and below its centreline but not to the sides, where a tilted nib sticks
+    out just as far. Everything that asked the engine left that ink alone —
+    the eraser went over it and nothing happened."""
+    bb = obj.bounding_box()
+    side = 0.0
+    if obj.type_name == "highlighter":
+        side = obj.height * transform_scale(obj.transform) * 0.5
+    return (bb.min_pt.x - side, bb.min_pt.y, bb.max_pt.x + side, bb.max_pt.y)
+
+
+def trim_cut_ends(run: Sequence[Tuple[float, float]], by: float,
+                  start: bool, end: bool) -> List[Tuple[float, float]]:
+    """The run with ``by`` taken off its cut ends, [] if nothing is left.
+
+    A stroke ends in a round cap that reaches half its width past its last
+    point. Ending on the eraser's edge, that cap was ink put back where it
+    had just been rubbed out."""
+    def shorten(pts):
+        left = by
+        for i in range(len(pts) - 1):
+            (ax, ay), (bx, by_) = pts[i], pts[i + 1]
+            d = math.hypot(bx - ax, by_ - ay)
+            if d > left:
+                t = left / d
+                return [(ax + (bx - ax) * t, ay + (by_ - ay) * t)] + pts[i + 1:]
+            left -= d
+        return []
+    pts = list(run)
+    if start:
+        pts = shorten(pts)
+    if end and pts:
+        pts = shorten(pts[::-1])[::-1]
+    return pts
+
+
 def subtract(outline: QPainterPath, eraser: QPainterPath) -> QPainterPath:
     """What survives. The single operation preview and commit share."""
     if outline is None or outline.isEmpty():
@@ -945,7 +1046,47 @@ def runs_are_faithful(candidate: QPainterPath, remainder: QPainterPath,
     if missing > allowance:
         return False                       # already over; don't price the rest
     extra = path_area(candidate.subtracted(remainder))     # ink we would add
+    # Judged apart, and hard. Ink missing beside a cut looks like a clean cut;
+    # ink that comes BACK where it was rubbed out looks like a broken eraser.
+    if extra > 1.5 + 0.35 * max(0, cut_ends) * half_size * half_size:
+        return False
     return (missing + extra) <= allowance
+
+
+def _thinned(pts: List[Tuple[float, float]],
+             tol: float = 0.12) -> List[Tuple[float, float]]:
+    """The outline without the points it does not need (Douglas-Peucker).
+
+    Nothing moves by more than ``tol`` px. Every erase cuts curves into short
+    straight pieces, and an outline erased ten times had seven points for
+    every one that did anything — all of them saved with the board."""
+    n = len(pts)
+    if n < 8:
+        return pts
+    keep = bytearray(n)
+    far = max(range(n), key=lambda i: (pts[i][0] - pts[0][0]) ** 2
+              + (pts[i][1] - pts[0][1]) ** 2)
+    keep[0] = keep[far] = keep[n - 1] = 1
+    todo = [(0, far), (far, n - 1)]
+    while todo:
+        a, b = todo.pop()
+        if b - a < 2:
+            continue
+        ax, ay = pts[a]
+        dx, dy = pts[b][0] - ax, pts[b][1] - ay
+        d = math.hypot(dx, dy)
+        if d < 1e-9:
+            off = [math.hypot(x - ax, y - ay) for x, y in pts[a + 1:b]]
+        else:
+            c = dy * ax - dx * ay
+            off = [abs(dy * x - dx * y - c) / d for x, y in pts[a + 1:b]]
+        worst = max(off)
+        if worst > tol:
+            m = a + 1 + off.index(worst)
+            keep[m] = 1
+            todo += [(a, m), (m, b)]
+    out = [p for p, k in zip(pts, keep) if k]
+    return out if len(out) >= 3 else pts
 
 
 def path_to_polygons(path: QPainterPath,
@@ -981,5 +1122,5 @@ def path_to_polygons(path: QPainterPath,
             area += x1 * y2 - x2 * y1
         if abs(area) * 0.5 < min_area:
             continue
-        out.append(pts)
+        out.append(_thinned(pts))
     return out

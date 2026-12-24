@@ -247,12 +247,8 @@ def test_a_file_waits_for_the_window_then_opens():
 # ── the import ──────────────────────────────────────────────────────────────
 
 def _pdf(path: Path, pages: int) -> Path:
-    import fitz
-    doc = fitz.open()
-    for i in range(pages):
-        doc.new_page().insert_text((72, 72), f"Page {i + 1}")
-    doc.save(str(path))
-    return path
+    from pdf_samples import make_pdf
+    return make_pdf(path, [(595, 842)] * pages)
 
 
 def _window(tmp: Path):
@@ -264,17 +260,13 @@ def _window(tmp: Path):
     return w
 
 
-def _answer(choice):
+def _answer(choice, layout="fit"):
     import ui.panels.open_into_dialog as oid
-    oid.OpenIntoDialog.ask = classmethod(lambda cls, *a, **k: choice)
+    oid.OpenIntoDialog.ask = classmethod(lambda cls, *a, **k: (choice, layout))
     return oid
 
 
 def test_a_pdf_opens_as_pages_on_a_new_board():
-    try:
-        import fitz   # noqa: F401
-    except ImportError:
-        return
     with tempfile.TemporaryDirectory() as d:
         tmp = Path(d)
         pdf = _pdf(tmp / "Optics.pdf", 5)
@@ -291,10 +283,6 @@ def test_a_pdf_opens_as_pages_on_a_new_board():
 
 
 def test_a_pdf_is_added_after_a_saved_boards_last_page():
-    try:
-        import fitz   # noqa: F401
-    except ImportError:
-        return
     with tempfile.TemporaryDirectory() as d:
         tmp = Path(d)
         pdf = _pdf(tmp / "Optics.pdf", 3)
@@ -320,11 +308,72 @@ def test_a_pdf_is_added_after_a_saved_boards_last_page():
         assert all(c.scene_at(i).has_bg_image for i in range(2, 5))
 
 
+def test_a_pdf_can_go_into_the_open_board_never_saved():
+    """The board on screen, with no file of its own yet: its pages stay, the
+    new ones follow, it is still the same unsaved board — and they sit the
+    way the Layout row said."""
+    with tempfile.TemporaryDirectory() as d:
+        tmp = Path(d)
+        w = _window(tmp)
+        c = w._canvas
+        oid = _answer(None)
+        _answer(oid.NEW_BOARD)
+        w.open_external_file(_pdf(tmp / "old.pdf", 2))
+        old = [c.scene_at(i).bg_image for i in range(2)]
+        where = w._current_board_path
+        assert w._current_lb_path is None
+        _answer(oid.OPEN_BOARD, "stretch")
+        w.open_external_file(_pdf(tmp / "more.pdf", 3))
+        assert w._current_board_path == where, "it moved to another board"
+        assert w._current_lb_path is None
+        assert c.page_count == 5
+        assert [c.scene_at(i).bg_image for i in range(2)] == old
+        assert [c.bg_fit_mode(c.scene_at(i).bg_image) for i in range(5)] == \
+            ["fit"] * 2 + ["stretch"] * 3
+
+
+def test_the_picker_offers_the_open_board_and_a_layout():
+    with tempfile.TemporaryDirectory() as d:
+        tmp = Path(d)
+        f = tmp / "deck.pptx"
+        f.write_bytes(b"PK")
+        from ui.panels.open_into_dialog import (OPEN_BOARD, NEW_BOARD,
+                                                OpenIntoDialog)
+        dlg = OpenIntoDialog(f, None, boards=[], open_pages=3)
+        assert [r.key for r in dlg._rows] == [NEW_BOARD, OPEN_BOARD]
+        dlg._pick(OPEN_BOARD)
+        assert dlg._go_btn.text() == "Add to this board"
+        assert dlg.layout_mode() == "fit"
+        dlg._layout_btns["stretch"].click()
+        assert dlg.layout_mode() == "stretch"
+        assert [m for m, b in dlg._layout_btns.items() if b.isChecked()] == ["stretch"]
+        dlg._go()
+        assert dlg.choice() == OPEN_BOARD
+        # A saved board that is open is offered once, not twice.
+        b = tmp / "Physics.lb"
+        b.write_bytes(b"x")
+        dlg = OpenIntoDialog(f, None, boards=[b], current_board=b, open_pages=3)
+        assert [r.key for r in dlg._rows] == [NEW_BOARD, OPEN_BOARD]
+
+
+def test_the_layout_starts_on_the_one_that_suits_the_page():
+    import zipfile
+    from pdf_samples import make_pdf
+    from ui.panels.open_into_dialog import default_layout
+    with tempfile.TemporaryDirectory() as d:
+        tmp = Path(d)
+        for name, w, h, want in (("tall", 595, 842, "auto"), ("wide", 960, 540, "fit")):
+            make_pdf(tmp / f"{name}.pdf", [(w, h)])
+            assert default_layout(tmp / f"{name}.pdf") == want, name
+            with zipfile.ZipFile(tmp / f"{name}.pptx", "w") as z:
+                z.writestr("ppt/presentation.xml",
+                           f'<p:presentation><p:sldSz cx="{w}00" cy="{h}00"/>'
+                           '<p:notesSz cx="1" cy="9"/></p:presentation>')
+            assert default_layout(tmp / f"{name}.pptx") == want, name
+        assert default_layout(tmp / "missing.pdf") == "fit"
+
+
 def test_cancel_changes_nothing():
-    try:
-        import fitz   # noqa: F401
-    except ImportError:
-        return
     with tempfile.TemporaryDirectory() as d:
         tmp = Path(d)
         w = _window(tmp)

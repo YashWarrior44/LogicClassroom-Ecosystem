@@ -35,7 +35,7 @@ sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__),
 
 from PySide6.QtWidgets import QApplication
 from PySide6.QtGui import QImage, QColor
-from PySide6.QtCore import QPoint, Qt
+from PySide6.QtCore import QPoint, Qt, QTimer
 
 _app = QApplication.instance() or QApplication([])
 
@@ -44,7 +44,20 @@ import ui.util.paths as paths
 from ui.util.scaling import UiScale
 
 
+_open: list = []
+
+
 def _window(pages=6, tag=True):
+    # The last test's window goes first. Left open, a hundred of them ran
+    # their timers and filtered every event, and the suite took ten times as
+    # long as its tests — past any time limit.
+    while _open:
+        old = _open.pop()
+        old._close_active_panel()
+        old.hide()
+        for t in old.findChildren(QTimer):
+            t.stop()
+        _app.removeEventFilter(old)
     tmp = Path(tempfile.mkdtemp(prefix="lb_reorder_"))
     paths.saves_dir = lambda: tmp
     import ui.main_window as mw
@@ -54,6 +67,7 @@ def _window(pages=6, tag=True):
     for n in ("warning", "question", "information", "critical"):
         setattr(mw.AeroAlert, n, staticmethod(lambda *a, **k: mw.AeroAlert.Yes))
     win = mw.MainWindow()
+    _open.append(win)
     win.resize(1500, 900)
     win.show()
     _app.processEvents()
@@ -334,7 +348,7 @@ def test_every_page_still_has_a_slot_even_without_a_card():
     realised window."""
     win, _tmp = _window(300, tag=False)
     panel = _panel(win)
-    expected = panel._pad * 2 + 300 * panel._card_h + 299 * panel._gap
+    expected = panel._pad * 2 + 300 * panel._heights[0] + 299 * panel._gap
     assert panel._content.height() == expected, (
         "content is %d px, expected %d for 300 pages"
         % (panel._content.height(), expected))
@@ -873,7 +887,7 @@ def test_the_menu_targets_the_card_under_the_pointer_not_the_current_page():
     panel = _panel(win)
     assert win._canvas.current_page == 0
     for page in range(6):
-        y = panel._pad + page * panel._slot_h() + panel._card_h // 2
+        y = panel._tops[page] + panel._heights[page] // 2
         assert panel._page_index_at(y) == page, (
             "a click over page %d resolved to page %d"
             % (page + 1, panel._page_index_at(y) + 1))
@@ -884,7 +898,7 @@ def test_a_click_in_the_gap_belongs_to_the_card_above_it():
     win, _tmp = _window(5)
     panel = _panel(win)
     for page in range(4):
-        y = panel._pad + page * panel._slot_h() + panel._card_h + 2
+        y = panel._tops[page] + panel._heights[page] + 2
         assert panel._page_index_at(y) == page
 
 
@@ -934,8 +948,9 @@ def test_a_card_actually_paints_its_own_background():
     # about which widget owns a pixel than about what the eye sees; what
     # the brief asks for is that the card reads as a lighter surface than
     # the panel around it.
+    # In the card's own margin, beside the picture.
     x = card.x() + card.width() // 2
-    inside = img.pixelColor(x, card.y() + card.height() // 2)
+    inside = img.pixelColor(card.x() + 7, card.y() + card.height() // 2)
     outside = img.pixelColor(x, card.y() + card.height()
                              + max(1, panel._gap // 2))
 
@@ -1401,6 +1416,8 @@ def test_every_gap_has_a_plus_page_row():
     assert [g.insert_at for _i, g in rows] == [1, 2, 3, 4]
     for i, g in rows:
         assert g.isVisible(), "gap %d's row is hidden at rest" % i
+        if panel._cards[i + 1] is None:
+            continue                # too far down the column to be built
         above = panel._cards[i].geometry()
         below = panel._cards[i + 1].geometry()
         assert g.y() >= above.bottom() and g.geometry().bottom() <= below.top(), (
@@ -1549,7 +1566,7 @@ def test_dragging_the_grip_moves_the_page():
     win, _tmp = _window(5)
     panel = _panel(win)
     before = _order(win._canvas)
-    slot = panel._slot_h()
+    slot = (panel._heights[0] + panel._gap)
     _grip_drag(panel, panel._cards[0], int(slot * 2.2))
     after = _order(win._canvas)
     assert after == [before[1], before[2], before[0], before[3], before[4]], \
@@ -1560,7 +1577,7 @@ def test_dragging_the_grip_up_moves_the_page_up():
     win, _tmp = _window(5)
     panel = _panel(win)
     before = _order(win._canvas)
-    slot = panel._slot_h()
+    slot = (panel._heights[0] + panel._gap)
     _grip_drag(panel, panel._cards[3], -int(slot * 1.2))
     after = _order(win._canvas)
     assert after == [before[0], before[1], before[3], before[2], before[4]], \
@@ -1584,12 +1601,12 @@ def test_the_cards_slide_while_the_grip_is_held():
                            Qt.LeftButton, Qt.LeftButton, Qt.NoModifier)
     grip.mousePressEvent(ev(QEvent.MouseButtonPress, start))
     grip.mouseMoveEvent(ev(QEvent.MouseMove,
-                           start + QPoint(0, int(panel._slot_h() * 1.3))))
+                           start + QPoint(0, int((panel._heights[0] + panel._gap) * 1.3))))
     import time
     t0 = time.time()
     while time.time() - t0 < 0.6:
         _app.processEvents()
-    assert card1.y() < y1 - panel._slot_h() * 0.6, \
+    assert card1.y() < y1 - (panel._heights[0] + panel._gap) * 0.6, \
         "page 2 did not slide up into page 1's slot while dragging"
     grip.mouseReleaseEvent(ev(QEvent.MouseButtonRelease, start))
     _settle(panel)
@@ -1713,6 +1730,192 @@ def test_the_pages_below_a_deleted_one_slide_up():
     _settle(panel)
     _panel_is_sound(panel, win._canvas)
     assert _order(win._canvas) == [0, 2, 3, 4, 5]
+
+
+# ── doing things fast ──────────────────────────────────────────────────────
+
+def _mouse(w, kind, gp):
+    from PySide6.QtCore import QCoreApplication, QEvent, QPointF
+    from PySide6.QtGui import QMouseEvent
+    down = kind != QEvent.MouseButtonRelease
+    QCoreApplication.sendEvent(w, QMouseEvent(
+        kind, QPointF(w.mapFromGlobal(gp)), QPointF(gp),
+        Qt.NoButton if kind == QEvent.MouseMove else Qt.LeftButton,
+        Qt.LeftButton if down else Qt.NoButton, Qt.NoModifier))
+
+
+def test_picking_a_page_up_before_the_last_one_landed_hides_nothing():
+    win, _tmp = _window(6, tag=False)
+    panel = _panel(win)
+    at = panel._cards[0].mapToGlobal(QPoint(5, 5))
+    assert panel._begin_drag(0, at)
+    panel._drag_moved(at + QPoint(0, panel._drag_slot_h * 2))
+    panel._end_drag(at + QPoint(0, panel._drag_slot_h * 2))
+    landed = panel._cards[2]
+    assert not landed.isVisible()                   # its ghost is landing
+    assert panel._begin_drag(0, panel._cards[0].mapToGlobal(QPoint(5, 5)))
+    assert landed.isVisible(), "invisible for the whole of the next drag"
+    panel._end_drag(at)
+    _settle(panel)
+    _panel_is_sound(panel, win._canvas)
+
+
+def test_a_second_finger_does_not_end_the_first_ones_drag():
+    win, _tmp = _window(6, tag=False)
+    panel = _panel(win)
+    a, b = panel._cards[0], panel._cards[2]
+    a._start_drag(a.mapToGlobal(QPoint(5, 5)))
+    b._start_drag(b.mapToGlobal(QPoint(5, 5)))
+    assert a._dragging and not b._dragging
+    b._drag_release(b.mapToGlobal(QPoint(5, 5)))
+    assert panel._drag_src == 0, "the wrong finger dropped the page"
+    a._drag_release(QPoint(0, 0))
+    _settle(panel)
+    _panel_is_sound(panel, win._canvas)
+
+
+def test_a_flick_cannot_pick_a_page_up_after_the_finger_has_gone():
+    """THE vanishing card. The scroller takes a flick over and eats its
+    release, so the card's hold timer ran on with nobody holding it."""
+    from PySide6.QtCore import QEvent
+    from PySide6.QtWidgets import QScroller
+    win, _tmp = _window(8, tag=False)
+    panel = _panel(win)
+    card = panel._cards[1]
+    gp = card.mapToGlobal(QPoint(30, 80))
+    _mouse(card, QEvent.MouseButtonPress, gp)
+    assert card._hold_timer.isActive()
+    panel._on_scroller_state(QScroller.State.Dragging)
+    assert not card._hold_timer.isActive(), "it will be picked up by nobody"
+    assert not card._press_live
+    assert QScroller.hasScroller(panel._scroll.viewport())
+
+
+def _portrait(win, *pages):
+    """Give these pages a portrait background that fills their width."""
+    path = Path(tempfile.mkdtemp()) / "tall.png"
+    im = QImage(600, 1100, QImage.Format_RGB32)
+    im.fill(QColor(245, 245, 235))
+    im.save(str(path))
+    for i in pages:
+        win._canvas.scene_at(i).bg_image = str(path)
+    win._canvas.invalidate_cache()
+
+
+def test_a_tall_page_gets_a_tall_card_of_the_same_width():
+    win, _tmp = _window(5, tag=False)
+    win.resize(1500, 3200)          # room to have them all built at once
+    _portrait(win, 1, 3)
+    panel = _panel(win)
+    cards = panel._cards
+    assert len({c.width() for c in cards}) == 1, "the card width changed"
+    for i, c in enumerate(cards):
+        w, h = win._canvas._page_size(i)
+        t = c._thumb_frame
+        assert abs(t.height() / t.width() - h / w) < 0.02, (i, t.size(), h / w)
+        assert c.y() == panel._tops[i] and c.height() == panel._heights[i]
+    assert cards[1].height() > 1.5 * cards[0].height()
+    # And the preview is of the whole page, not the part on the canvas.
+    pm = win._thumb_manager.get_thumbnail(1)
+    w, h = win._canvas._page_size(1)
+    assert abs(pm.height() / pm.width() - h / w) < 0.03
+
+
+def test_mixed_cards_reorder_to_where_they_are_dropped():
+    win, _tmp = _window(5)
+    win.resize(1500, 3200)
+    _portrait(win, 1, 3)
+    for src in range(5):
+        for dst in range(5):
+            panel = _panel(win)
+            before = _order(win._canvas)
+            card = panel._cards[src]
+            at = card.mapToGlobal(QPoint(5, 5))
+            assert panel._begin_drag(src, at)
+            panel._drag_to = dst
+            want = panel._slot_y(dst)
+            # The cards settle clear of each other and of the gap.
+            _settle(panel)
+            spans = sorted([(c.y(), c.y() + c.height())
+                            for i, c in enumerate(panel._cards)
+                            if c is not None and i != src]
+                           + [(want, want + panel._heights[src])])
+            for (_a, end), (start, _b) in zip(spans, spans[1:]):
+                assert start - end == panel._gap, (src, dst, spans)
+            panel._drag_to = src
+            panel._drag_moved(at + QPoint(0, want - panel._tops[src]))
+            assert panel._drag_to == dst, (src, dst, panel._drag_to)
+            panel._end_drag(at)
+            _settle(panel)
+            _panel_is_sound(panel, win._canvas)
+            after = list(before)
+            after.insert(dst, after.pop(src))
+            assert _order(win._canvas) == after, (src, dst)
+
+
+def test_random_fast_use_never_breaks_the_panel():
+    """What a class does to it: drags, second grabs, deletes, adds, inserts
+    and scrolls, each before the last has finished."""
+    import random
+    from PySide6.QtCore import QEvent
+    for seed in range(6):
+        rng = random.Random(seed)
+        n = rng.randint(4, 10)
+        win, _tmp = _window(n, tag=False)
+        _portrait(win, *rng.sample(range(n), n // 3))
+        panel = _panel(win)
+        log = []
+
+        def pump():
+            for _ in range(rng.randint(0, 4)):
+                _app.processEvents()
+        for _ in range(60):
+            # On screen only: a press outside the panel closes it.
+            vp = panel._scroll.viewport()
+            cards = [c for c in panel._cards
+                     if c is not None and c.isVisible() and c.x() >= 0
+                     and 0 <= c._grip.mapTo(vp, QPoint(0, 0)).y() < vp.height() - 40]
+            op = rng.choice(("del", "add", "gap", "scroll", "drag", "drag", "two"))
+            if cards:
+                c = rng.choice(cards)
+            else:
+                op = "scroll"       # between two tall cards; find another
+            log.append(op)
+            n = win._canvas.page_count
+            bar = panel._scroll.verticalScrollBar()
+            if op == "del" and n > 2:
+                c._del_btn.click()
+            elif op == "add" and n < 14:
+                panel._on_add_clicked()
+            elif op == "gap" and n < 14:
+                shown = [g for g in panel._gaps.values() if g.isVisible()]
+                if shown:
+                    rng.choice(shown).click()
+            elif op == "scroll":
+                bar.setValue(bar.value() + rng.randint(-900, 900))
+            elif op in ("drag", "two") and c._grip.isVisible():
+                g = c._grip
+                gp = g.mapToGlobal(QPoint(6, 6))
+                _mouse(g, QEvent.MouseButtonPress, gp)
+                y = 0
+                for _ in range(rng.randint(0, 5)):
+                    y += rng.randint(-200, 200)
+                    _mouse(g, QEvent.MouseMove, gp + QPoint(0, y))
+                    pump()
+                if op == "two":
+                    o = rng.choice(cards)
+                    if o is not c and o._grip.isVisible():
+                        q = o._grip.mapToGlobal(QPoint(6, 6))
+                        _mouse(o._grip, QEvent.MouseButtonPress, q)
+                        _mouse(o._grip, QEvent.MouseButtonRelease, q)
+                _mouse(g, QEvent.MouseButtonRelease, gp + QPoint(0, y))
+            pump()
+            if rng.random() < 0.3:
+                _settle(panel)
+                _panel_is_sound(panel, win._canvas)
+                assert panel._drag_ghost is None and panel._drop_ghost is None
+                assert not panel._scroller_suspended
+        win.hide()
 
 
 def test_a_recycled_card_gets_its_bin_back_when_the_board_grows():

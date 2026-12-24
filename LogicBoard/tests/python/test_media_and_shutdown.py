@@ -65,7 +65,7 @@ class _FakeLib:
     def page_path(self, item, idx):
         return f"frame-{idx}"
 
-    def step_path(self, item, idx, step):
+    def slide_path(self, item, idx):
         return f"frame-{idx}"
 
 
@@ -243,7 +243,7 @@ def test_the_layout_starts_on_fit_the_canvas():
     cropped. It used to open on "Fill The Whole Canvas", which trimmed the
     edge off every slide that was not the board's shape — and a teacher who
     never opened the Layout section never knew why their footer was gone."""
-    MediaActionsPanel._session_layout_mode = "fit"      # a fresh start
+    MediaActionsPanel._session_layouts = {True: None, False: None}      # a fresh start
     p, item = _panel_with_item()
     assert p.layout_mode == "fit", p.layout_mode
     on = [k for k, o in p._layout_opts.items() if o.isChecked()]
@@ -261,7 +261,7 @@ def test_the_layout_starts_on_fit_the_canvas():
 def test_the_layout_is_remembered_until_a_restart():
     """Picked once, the next Media Manager opens on it; only a restart (a
     new process, so a fresh class attribute) puts it back to "fit"."""
-    MediaActionsPanel._session_layout_mode = "fit"
+    MediaActionsPanel._session_layouts = {True: None, False: None}
     p, _ = _panel_with_item()
     p._on_layout_mode_picked("stretch")
     q, _ = _panel_with_item()
@@ -270,7 +270,7 @@ def test_the_layout_is_remembered_until_a_restart():
     assert on == ["stretch"], on
     q._on_layout_mode_picked("auto")
     assert _panel_with_item()[0].layout_mode == "auto"
-    MediaActionsPanel._session_layout_mode = "fit"
+    MediaActionsPanel._session_layouts = {True: None, False: None}
 
 
 def test_picking_a_layout_ticks_exactly_one():

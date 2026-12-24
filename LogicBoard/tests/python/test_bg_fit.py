@@ -55,8 +55,8 @@ def _canvas(img_w, img_h, mode="auto"):
 
 
 def _dest(c, s):
-    pm, rect = c._bg_image_layout(s)
-    assert pm is not None and rect is not None
+    rect = c._bg_dest_rect(s)
+    assert rect is not None
     return rect
 
 

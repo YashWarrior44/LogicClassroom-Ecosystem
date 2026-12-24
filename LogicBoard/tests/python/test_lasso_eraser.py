@@ -257,6 +257,24 @@ def test_the_panel_offers_lasso_and_reports_it():
     assert p._size_slot.currentIndex() == 1, "the size slider shows for lasso"
 
 
+def test_the_mode_buttons_are_perfect_squares():
+    from ui.panels.eraser_panel import EraserPanel
+    p = EraserPanel(None)
+    p.show(); _app.processEvents()
+    sides = {(b.width(), b.height()) for b in p._mode_btns.values()}
+    assert len(sides) == 1, sides
+    w, h = sides.pop()
+    assert w == h, "%d x %d" % (w, h)
+    # The icon and the name are one group in the middle of it.
+    img = p._object_btn.grab().toImage()
+    bg = img.pixelColor(w // 2, h - 6).lightness()
+    rows = [y for y in range(6, h - 6)
+            if any(abs(img.pixelColor(x, y).lightness() - bg) > 70
+                   for x in range(10, w - 10))]
+    above, below = rows[0], h - 1 - rows[-1]
+    assert abs(above - below) <= h * 0.12, "%d px above, %d below" % (above, below)
+
+
 def test_the_panel_is_one_size_and_as_wide_as_the_pen_panel():
     from ui.panels.eraser_panel import EraserPanel
     from ui.panels.pen_panel import PenPanel
@@ -322,6 +340,45 @@ def test_switching_mode_keeps_each_modes_size():
     assert c.eraser_size == 30.0
     c.set_eraser_mode("object")
     assert c.eraser_size == 90.0
+
+
+
+# ── how the loop is drawn ───────────────────────────────────────────────────
+
+def _drawn_loop(erase):
+    c, _ih, _s = _board()
+    c.show()
+    _app.processEvents()
+    c.repaint()
+    blank = c.grab().toImage()
+    c.begin_lasso(erase=erase)
+    for p in _loop(200, 150, 700, 600, 160):
+        c.add_lasso_point(p)
+        _app.processEvents()
+    return c, blank, c.grab().toImage()
+
+
+def test_there_is_a_line_and_nothing_inside_it():
+    """No tint over what is circled, for the eraser or for selecting."""
+    for erase in (True, False):
+        c, blank, img = _drawn_loop(erase)
+        for x, y in ((450, 375), (380, 300), (520, 450), (450, 520)):
+            assert img.pixelColor(x, y) == blank.pixelColor(x, y), (
+                "tinted at %d,%d (erase=%s)" % (x, y, erase))
+        want = c.ERASE_COLOR if erase else c.SELECT_COLOR
+        solid = sum(img.pixelColor(x, y).getRgb()[:3] == want
+                    for y in range(140, 610, 2) for x in range(190, 710, 2))
+        assert solid > 200, "no solid line: %d pixels of its colour" % solid
+        c.end_lasso()
+
+
+def test_drawing_it_piece_by_piece_leaves_no_scraps():
+    """Only the moving end is repainted for each sample; that has to add up
+    to what drawing the finished line in one go gives."""
+    c, _blank, img = _drawn_loop(True)
+    c.repaint()
+    assert c.grab().toImage() == img
+    c.end_lasso()
 
 
 if __name__ == "__main__":

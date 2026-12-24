@@ -55,14 +55,8 @@ def _board():
 
 
 def _pdf(path: Path, pages=3) -> Path:
-    import fitz
-    doc = fitz.open()
-    for i in range(pages):
-        pg = doc.new_page(width=400, height=300)
-        pg.insert_text((40, 80), f"Page {i + 1}", fontsize=28)
-    doc.save(str(path))
-    doc.close()
-    return path
+    from pdf_samples import make_pdf
+    return make_pdf(path, [(400, 300)] * pages)
 
 
 # ── 1. the PowerPoint check is real ─────────────────────────────────────────
@@ -109,7 +103,7 @@ def test_an_unrendered_pdf_renders_from_the_original_on_the_board():
     def _broken(self, item, *a, **k):
         item.preview_count = 0
         item.render_error = RENDER_ERR_FAILED
-    with _Swap(MediaLibrary, _build_pdf_cache=_broken):
+    with _Swap(MediaLibrary, _read_pdf=_broken):
         item = lib.import_file(src)
     assert item.needs_render and item.render_error == RENDER_ERR_FAILED
     os.remove(src)            # Render must NOT need the file it came from

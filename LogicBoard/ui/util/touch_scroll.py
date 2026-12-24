@@ -64,7 +64,8 @@ from __future__ import annotations
 import ctypes
 import sys
 
-from PySide6.QtCore import QEvent, QObject, Qt
+from PySide6.QtCore import QCoreApplication, QEvent, QObject, QPointF, Qt
+from PySide6.QtGui import QScrollEvent
 import logging
 
 from PySide6.QtWidgets import (
@@ -87,16 +88,6 @@ def _scrollbar_qss(width: int | None = None) -> str:
     """
     from ui.theme.fluent_styles import scrollbar
     return scrollbar(width, tk=theme_mgr.tokens)
-
-
-def canvas_scrollbar_qss(width: int | None = None) -> str:
-    """The same slim bar, for a STANDALONE QScrollBar rather than a scroll area.
-
-    ``width`` overrides the default track thickness. The canvas passes a
-    fatter one: its bar is dragged with a finger on a wall-mounted board,
-    where the 10 px a mouse is happy with is a miss.
-    """
-    return _scrollbar_qss(width)
 
 
 def apply_modern_scrollbar(area: QAbstractScrollArea,
@@ -208,10 +199,26 @@ def suspend_touch_scroll(area: QAbstractScrollArea) -> bool:
         # underneath the card being dragged.
         QScroller.scroller(vp).stop()
         QScroller.ungrabGesture(vp)
+        _undo_overshoot(area)
         return True
     except Exception:
         logger.debug("could not suspend the scroller", exc_info=True)
         return False
+
+
+def _undo_overshoot(area: QAbstractScrollArea) -> None:
+    """Put the viewport back if it was let go mid rubber-band.
+
+    The bounce past an end of the list MOVES THE VIEWPORT, and the scroller
+    moves it back as the bounce plays out. Stopped halfway, it never does:
+    the whole list stayed shifted, with a blank strip where it had been.
+    A scroll event that says "no overshoot" is how the scroller itself
+    would have ended it.
+    """
+    h, v = area.horizontalScrollBar(), area.verticalScrollBar()
+    QCoreApplication.sendEvent(area.viewport(), QScrollEvent(
+        QPointF(h.value(), v.value()), QPointF(0, 0),
+        QScrollEvent.ScrollState.ScrollUpdated))
 
 
 def resume_touch_scroll(area: QAbstractScrollArea) -> None:

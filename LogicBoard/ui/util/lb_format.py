@@ -14,8 +14,7 @@ contains everything needed to recreate that board:
         ├── temps/                  ← generated renders + cache manifest
         │   ├── media/<safe_name>/
         │   │   ├── cache_manifest.json
-        │   │   ├── slide_001_anim_000.webp
-        │   │   └── thumb_001.webp
+        │   │   └── slides.pdf      ← a presentation's slides
         │   └── nav_pages/page_NNNN.webp
         └── thumbnails/             ← (reserved for future use)
 
@@ -38,8 +37,8 @@ Cache reuse
 Because the workdir is a faithful extraction of the .lb's full contents
 (including ``temps/`` and ``thumbnails/``), every existing MediaLibrary /
 MediaCache lookup that checks ``cache_manifest.json`` keeps working unchanged.
-Already-rendered PPT slides, PDF pages, navigation thumbnails, and media
-manager thumbnails are reused directly — no regeneration on open.
+A presentation's slides and the navigation thumbnails are reused directly, and
+so are the page pictures (WEBP) in boards from before PDFs were drawn natively.
 """
 from __future__ import annotations
 

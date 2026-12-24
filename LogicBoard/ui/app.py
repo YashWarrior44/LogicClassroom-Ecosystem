@@ -5,6 +5,15 @@ app.py — LogicBoard application entry point.
 from __future__ import annotations
 
 import sys
+
+if "--pdf-worker" in sys.argv[1:2]:
+    # Started by ourselves, to draw PDF pages (see ui/util/pdf_worker.py).
+    # Before anything else: it needs none of the rest of the app.
+    from ui.util.pdf_worker import main as _pdf_worker
+    _pdf_worker()
+    import os
+    os._exit(0)
+
 import logging
 from pathlib import Path
 

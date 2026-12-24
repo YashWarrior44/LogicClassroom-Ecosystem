@@ -132,52 +132,6 @@ def test_the_frame_is_removed_and_the_active_look_kept_for_our_windows_only():
         mica._HWNDS.discard(ours)
 
 
-_CAPTURE_CHILD = r'''
-import os, sys, ctypes
-sys.path.insert(0, sys.argv[1])
-from ctypes import wintypes as wt
-from PySide6.QtWidgets import QApplication, QWidget
-from PySide6.QtGui import QPainter, QColor
-app = QApplication([])
-class W(QWidget):
-    def paintEvent(self, _):
-        QPainter(self).fillRect(self.rect(), QColor(10, 200, 90))
-w = W(); w.setGeometry(-6000, -6000, 1280, 720); w.show()
-for _ in range(20): app.processEvents()
-from ui.util import ppt_renderer as pr
-k32, u32 = ctypes.windll.kernel32, ctypes.windll.user32
-k32.GetCurrentProcess.restype = wt.HANDLE
-u32.GetGuiResources.argtypes = [wt.HANDLE, wt.DWORD]
-gdi = lambda: u32.GetGuiResources(k32.GetCurrentProcess(), 0)
-img, size, ok = pr._capture_hwnd(int(w.winId()))
-before = gdi()
-for _ in range(150):
-    img, size, ok = pr._capture_hwnd(int(w.winId()))
-after = gdi()
-c = img.getpixel((img.width // 2, img.height // 2)) if img else None
-print("RESULT", ok, size, c, after - before)
-sys.stdout.flush(); os._exit(0)
-'''
-
-
-def test_the_slide_capture_reads_the_window_and_leaks_nothing():
-    """PrintWindow of a window of OUR OWN, parked off-screen — the capture
-    the animated PowerPoint import makes ~25 times a second."""
-    if sys.platform != "win32":
-        return
-    env = dict(os.environ)
-    env.pop("QT_QPA_PLATFORM", None)            # needs a real HWND
-    out = subprocess.run([sys.executable, "-c", _CAPTURE_CHILD, str(ROOT)],
-                         capture_output=True, text=True, timeout=120, env=env)
-    line = [l for l in out.stdout.splitlines() if l.startswith("RESULT")]
-    assert line, "the capture process died: %s" % out.stderr[-800:]
-    _r, ok, *rest = line[0].split(" ", 2)
-    assert ok == "True", line[0]
-    assert "(10, 200, 90)" in line[0], "captured the wrong pixels: " + line[0]
-    leaked = int(line[0].rsplit(" ", 1)[1])
-    assert leaked <= 0, "%d GDI objects leaked over 150 captures" % leaked
-
-
 if __name__ == "__main__":
     import logging
     logging.disable(logging.WARNING)

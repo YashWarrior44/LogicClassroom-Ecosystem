@@ -7,6 +7,7 @@ from typing import Optional, TYPE_CHECKING
 from PySide6.QtCore import Qt, QPoint, QPointF, QRectF, QEvent
 from PySide6.QtGui import QMouseEvent, QTabletEvent
 from ui.canvas.touch_classifier import TouchFeatures
+from ui.util.input_calibration import SOURCELESS_GEOMETRY
 import ui.canvas.erase_geometry as eg
 from ui.canvas import shape_geometry as sg
 
@@ -144,6 +145,8 @@ class InputHandler:
         # against the last page records no movement either — so a flick into
         # the end of the board cannot launch a glide into a wall.
         self._scroll_history = []
+        # Where the pen was last, while its back tip is scrolling the list.
+        self._pen_scroll_y = None
         # (the _gesture_start_dist / _scale / _center / _offset fields that
         # used to live here were pinch-zoom anchors — removed with it)
 
@@ -178,6 +181,13 @@ class InputHandler:
         # without it a pen coming down on a coasting board draws a stroke
         # across a view that is still moving.
         canvas.stop_fling()
+        # The back tip of a real pen, set to Scroll. Before the test for a
+        # page underneath: the gaps between sheets scroll like anywhere else.
+        if self._current_tool() == "scroll":
+            self._pen_scroll_y = event.position().y()
+            self._scroll_history.clear()
+            self._note_scroll_sample()
+            return
         # Nothing to draw on — a gap between sheets, or the margin beside
         # them. Guarded HERE rather than in the widget because tablet_event
         # synthesises a press and calls this directly, so this is the one
@@ -254,6 +264,12 @@ class InputHandler:
 
     def mouse_move(self, event):
         canvas = self._canvas
+        if self._pen_scroll_y is not None:
+            y = event.position().y()
+            canvas.scroll_by(self._pen_scroll_y - y)
+            self._pen_scroll_y = y
+            self._note_scroll_sample()
+            return
         scene_pt = canvas.screen_to_scene(event.position())
         tool = self._current_tool()
 
@@ -278,6 +294,12 @@ class InputHandler:
     def mouse_release(self, event):
         if event.button() != Qt.LeftButton: return
         canvas = self._canvas
+        if self._pen_scroll_y is not None:
+            self._pen_scroll_y = None
+            vy, _vx = self._release_velocity(time.time() * 1000.0)
+            canvas.start_fling(vy=vy)
+            self._scroll_history.clear()
+            return
         scene_pt = canvas.screen_to_scene(event.position())
         tool = self._current_tool()
 
@@ -310,7 +332,36 @@ class InputHandler:
         after the user picks tools in the Pen panel."""
         VALID = {"pen", "highlighter", "brush", "select", "eraser"}
         if front in VALID: self._dual_front_tool = front
-        if back  in VALID: self._dual_back_tool  = back
+        # Scrolling is a back-tip job only: the front one is for writing.
+        if back in VALID | {"scroll"}: self._dual_back_tool = back
+
+    def _back_tool(self) -> str:
+        """The back tip's tool as things stand. Scroll belongs to the page
+        list; showing one page at a time there is nothing to scroll to, and
+        a tip that did nothing would look broken, so it selects."""
+        if (self._dual_back_tool == "scroll"
+                and self._canvas.canvas_style != "scroll_list"):
+            return "select"
+        return self._dual_back_tool
+
+    def _finger_scrolls(self, tp) -> bool:
+        """Write with the pen, scroll with a finger: is this contact the
+        finger? Dual Pen, with Scroll on the back tip.
+
+        On a board whose front tip arrives as a PEN (or as a plain click),
+        no touch can be the front tip, so every one scrolls — a fingertip is
+        smaller than the back tip that was calibrated, and size alone would
+        call it the front. Otherwise size is what there is to go on."""
+        if (self._canvas.tool != "dual_pen" or self._back_tool() != "scroll"
+                or self._drawing or self._is_palm(tp)):
+            return False
+        cal = getattr(getattr(self._canvas, "_touch_classifier", None), "_cal", None)
+        front = getattr(cal, "stylus_profile", None)
+        if self._mouse_is_stylus_front or (
+                front is not None and front.calibrated
+                and front.source in SOURCELESS_GEOMETRY):
+            return True
+        return self._classify_touch(tp) == "eraser"
 
     def set_mouse_is_stylus_front(self, enabled: bool) -> None:
         """Treat a left click as the stylus FRONT tip (see the attribute
@@ -350,7 +401,7 @@ class InputHandler:
         t = self._canvas.tool
         if t != "dual_pen":
             return t
-        return self._dual_back_tool if self._active_tip == "back" else self._dual_front_tool
+        return self._back_tool() if self._active_tip == "back" else self._dual_front_tool
 
     def tablet_event(self, event):
         self._current_pressure = event.pressure()
@@ -365,6 +416,10 @@ class InputHandler:
         except Exception:
             self._active_tip = "front"
         t = event.type()
+        if self._active_tip == "back" and self._pen_eraser_is_palm():
+            self._tablet_palm(event)
+            event.accept()
+            return
         emap = {QEvent.TabletPress: QEvent.MouseButtonPress,
                 QEvent.TabletMove: QEvent.MouseMove,
                 QEvent.TabletRelease: QEvent.MouseButtonRelease}
@@ -374,6 +429,39 @@ class InputHandler:
         elif t == QEvent.TabletMove: self.mouse_move(fake)
         elif t == QEvent.TabletRelease: self.mouse_release(fake); self._current_pressure = -1.0
         event.accept()
+
+    def _pen_eraser_is_palm(self) -> bool:
+        """Is a pen-eraser contact, on this board, a resting palm? Only when
+        the palm was calibrated that way. With palm handling off nothing is
+        a palm, and the contact is an ordinary one again."""
+        canvas = self._canvas
+        if getattr(canvas, "_touch_mode", "palm_rejection") == "palm_off":
+            return False
+        cal = getattr(getattr(canvas, "_touch_classifier", None), "_cal", None)
+        return bool(cal is not None and cal.palm_is_pen_eraser)
+
+    def _tablet_palm(self, event) -> None:
+        """A palm that arrived as the pen's eraser: erase with it or ignore
+        it, as the palm setting says — what a palm does on the touch path."""
+        canvas = self._canvas
+        if getattr(canvas, "_touch_mode", "palm_rejection") != "palm_eraser":
+            return
+        t, tid = event.type(), "pen-eraser"
+        pt = canvas.screen_to_scene(event.position())
+        if t == QEvent.TabletPress:
+            canvas.stop_fling()
+            if not canvas.accepts_input_at(event.position()):
+                return
+            self._erased_ids.clear()
+            canvas._palm_erasing = True
+            self._erase_touch_press(pt, tid, palm=True)
+        elif t == QEvent.TabletMove and canvas._palm_erasing:
+            self._erase_touch_move(pt, tid, palm=True)
+        elif t == QEvent.TabletRelease and canvas._palm_erasing:
+            self._erase_touch_end(tid)
+            self._erased_ids.clear()
+            canvas._palm_erasing = False
+            canvas.update()
 
     # ================================================================
     # Touch
@@ -459,7 +547,8 @@ class InputHandler:
                     continue
                 if self._is_palm(tp) and not palm_is_eraser:
                     continue          # a resting palm is not a scroll
-                if not canvas.accepts_input_at(tp.position()):
+                if (not canvas.accepts_input_at(tp.position())
+                        or self._finger_scrolls(tp)):
                     self._one_finger_scroll = True
                     self._gesture_active = True
                 break
@@ -1448,30 +1537,32 @@ class InputHandler:
         scene = canvas.current_scene(); stack = canvas.current_stack()
         if not scene or not stack: return
         tool = tool or self._current_tool()
-        if tool in ("highlighter", "brush"):
-            # Both are chisel ribbons and both commit as HighlighterStroke.
-            # The brush is the opaque one, and its opacity is what marks it as
-            # a brush when the board is read back — see ui/canvas/brush_ink.py
-            # for why the two share a stored type.
+        if tool == "brush":
+            # Stored as a HighlighterStroke, and its full opacity is what says
+            # it is a brush's — see ui/canvas/brush_ink.py.
             from ui.canvas.brush_ink import BRUSH_OPACITY
-            is_brush = (tool == "brush")
             stroke = lbe.HighlighterStroke()
-            sc = canvas.brush_color if is_brush else canvas.highlighter_color
+            sc = canvas.brush_color
+            stroke.opacity = BRUSH_OPACITY
+            stroke.height = canvas.brush_height
             stroke.stroke_color = lbe.RGBA(sc.red(),sc.green(),sc.blue(),sc.alpha())
-            stroke.opacity = (BRUSH_OPACITY if is_brush
-                              else canvas._highlighter_alpha/255.0)
-            stroke.height = (canvas.brush_height if is_brush
-                             else canvas.highlighter_height)
             stroke.reserve(len(pts))
             for p in pts: stroke.add_point(lbe.Vec2f(p.x(),p.y()))
             # No simplify — keep the ribbon identical to its live preview.
         else:
+            # A highlighter is a thick pen you can see through, and nothing
+            # else: the same stroke, drawn, moved and erased the same way.
             stroke = lbe.FreehandStroke()
-            # active_pen_color, not pen_color: a Dual Pen stroke resolves to
-            # the pen tool but draws with Dual Pen's own ink.
-            sc = canvas.active_pen_color()
+            if tool == "highlighter":
+                sc = canvas.highlighter_color
+                stroke.opacity = canvas._highlighter_alpha / 255.0
+                stroke.stroke_width = canvas.highlighter_height
+            else:
+                # active_pen_color, not pen_color: a Dual Pen stroke resolves
+                # to the pen tool but draws with Dual Pen's own ink.
+                sc = canvas.active_pen_color()
+                stroke.stroke_width = canvas.pen_width
             stroke.stroke_color = lbe.RGBA(sc.red(),sc.green(),sc.blue(),sc.alpha())
-            stroke.stroke_width = canvas.pen_width
             stroke.reserve(len(pts))
             for i,p in enumerate(pts):
                 pr = pressures[i] if i<len(pressures) else -1.0
@@ -1479,8 +1570,7 @@ class InputHandler:
             # NO simplify(). Douglas-Peucker reduction changes the point set,
             # which makes the quad-Bézier smoothing produce a slightly
             # different curve from the live preview — exactly the "stroke
-            # changes after release" bug. Highlighter has never simplified
-            # for the same reason; bring pen in line.
+            # changes after release" bug.
         stack.push_stroke(scene, stroke)
         canvas.invalidate_cache(); canvas.mark_dirty()
 
@@ -1664,8 +1754,8 @@ class InputHandler:
             return None
         t = obj.transform
         scale = self._transform_scale(t)
-        size = (obj.height if tn == "highlighter" else obj.stroke_width) * scale
-        if size <= 0.0:
+        size = obj.stroke_width * scale
+        if not 0.0 < size <= eg.STROKE_MAX_WIDTH:
             return None
         if t.is_identity():
             world = [(p[0], p[1]) for p in pts]
@@ -1674,10 +1764,6 @@ class InputHandler:
 
         half = size * 0.5
         runs = eg.surviving_runs(world, field, min_len=max(0.5, half * 0.4))
-        if tn == "highlighter":
-            # A one-point highlighter run has no ribbon to sweep, so it would
-            # paint nothing while the remainder still holds ink there.
-            runs = [r for r in runs if len(r) >= 2]
         if not runs:
             # The centreline is entirely covered but ink survives anyway —
             # crumbs along an edge the eraser passed beside. Polygons.
@@ -1694,57 +1780,29 @@ class InputHandler:
                     (abs(p[0] - lx) < 1e-6 and abs(p[1] - ly) < 1e-6))
 
         cut_ends = 0
-        thickest_cut = 0.0
+        kept = []
         for r in runs:
-            if not _is_original_end(r[0]):
-                cut_ends += 1
-                if len(r) >= 2:
-                    thickest_cut = max(thickest_cut,
-                                       self._cut_thickness(tn, size, r[0], r[1]))
-            if not _is_original_end(r[-1]):
-                cut_ends += 1
-                if len(r) >= 2:
-                    thickest_cut = max(thickest_cut,
-                                       self._cut_thickness(tn, size, r[-2], r[-1]))
+            cut0 = not _is_original_end(r[0])
+            cut1 = not _is_original_end(r[-1])
+            r = eg.trim_cut_ends(r, half, cut0, cut1) if len(r) > 1 else r
+            if r:
+                cut_ends += cut0 + cut1
+                kept.append(r)
+        runs = kept
+        if not runs:
+            return None
 
         # ---- Did the eraser even COVER the ink it is being asked to cut? ----
         # A stroke stores one thickness, so cutting its centreline removes the
-        # ink's FULL thickness across the cut. That is only what the eraser did
-        # if the eraser was at least as wide as the ink is thick. When it was
-        # narrower, the split necessarily takes a band of
-        # ``thickness - 2r`` that the eraser never went near — and on a big
-        # stroke that is a lot of ink while still being a small FRACTION of it,
-        # which is exactly how it slipped past ``runs_are_faithful``: every
-        # term of that allowance scales with the stroke's own area, so a 250 px
-        # eraser drawn through a 560 px band had its 36,000 px² of wrongly
-        # removed ink forgiven as 4% of a million.
-        #
-        # This is not a heuristic standing in for the measurement — it is the
-        # precondition the measurement's error model assumes. The
-        # cap-versus-scoop sliver it prices at ``half²`` is only a sliver while
-        # the eraser covers the thickness; past that the true difference is a
-        # full-height gap and no tolerance calibrated on slivers describes it.
-        if cut_ends and field.r * 2.0 < thickest_cut:
+        # ink's FULL thickness across the cut, which is what the eraser did
+        # only if it was at least that wide.
+        if cut_ends and field.r * 2.0 < size:
             return None
-
-        # The chisel builder is handed in with THIS object's nib angle bound.
-        # It used to be passed bare, so every chisel outline the eraser
-        # computed used an upright nib — correct for a highlighter, wrong for
-        # a brush stroke, which is drawn tilted. The eraser was measuring
-        # coverage against a shape the renderer never painted, so cuts landed
-        # in the wrong place and the surviving fragments came back a different
-        # shape from the stroke that went in.
-        from ui.canvas.brush_ink import nib_angle_for
-        _angle = nib_angle_for(obj)
-
-        def _chisel(pts_, size_, *a, **k):
-            k.setdefault("angle_deg", _angle)
-            return canvas._chisel_path(pts_, size_, *a, **k)
 
         parts = eg.runs_outline_parts(
             runs, tn, size,
             build_freehand_path=canvas._build_freehand_path,
-            chisel_path=_chisel,
+            chisel_path=canvas._chisel_path,
         )
 
         # ---- Would splitting change how the ink SHADES itself? -------------
@@ -1793,27 +1851,6 @@ class InputHandler:
             return int(obj.stroke_color.a) < 255
         except Exception:
             return False
-
-    @staticmethod
-    def _cut_thickness(tn: str, size: float, a, b) -> float:
-        """How thick the ink is ACROSS the direction of travel ``a`` -> ``b``.
-
-        A pen is a disc, so it is ``size`` whichever way it goes. A
-        highlighter is not: ``_chisel_path`` sweeps an axis-aligned bar
-        ``nib`` wide and ``size`` tall, so a horizontal stroke is a tall band
-        and a vertical one is a thin line. Using the height for both would
-        send every vertical highlighter cut to the polygon fallback it does
-        not need — the eraser covers a nib easily.
-        """
-        if tn != "highlighter":
-            return size
-        dx, dy = b[0] - a[0], b[1] - a[1]
-        length = math.hypot(dx, dy)
-        if length < 1e-9:
-            return size
-        nib = max(1.5, size * 0.06)
-        # Support width of the nib rectangle along the normal to travel.
-        return (nib * abs(dy) + size * abs(dx)) / length
 
     # ================================================================
     # Pixel eraser — commit (engine-side stroke splitting)
@@ -1874,9 +1911,8 @@ class InputHandler:
 
             # World-space bbox fast reject for everything.
             bb = obj.bounding_box()
-            if bb.max_pt.x < emin_x or bb.min_pt.x > emax_x:
-                continue
-            if bb.max_pt.y < emin_y or bb.min_pt.y > emax_y:
+            x0, y0, x1, y1 = eg.ink_box(obj, self._transform_scale)
+            if x1 < emin_x or x0 > emax_x or y1 < emin_y or y0 > emax_y:
                 continue
 
             if tn in ("line", "arrow"):
@@ -1984,14 +2020,9 @@ class InputHandler:
                 size = extras["world_size"]
                 for run in payload:
                     pts = [(float(x), float(y)) for x, y in run]
-                    if tn == "highlighter":
-                        ns = lbe.HighlighterStroke()
-                        ns.set_points(pts)
-                        ns.height = size
-                    else:
-                        ns = lbe.FreehandStroke()
-                        ns.set_points(pts)
-                        ns.stroke_width = size
+                    ns = lbe.FreehandStroke()
+                    ns.set_points(pts)
+                    ns.stroke_width = size
                     ns.stroke_color = lbe.RGBA(c.r, c.g, c.b, c.a)
                     ns.opacity = orig.opacity
                     actions.append(("add", ns))
@@ -2292,7 +2323,16 @@ class InputHandler:
         canvas = self._canvas; scene = canvas.current_scene(); stack = canvas.current_stack()
         if not scene or not stack or not HAS_ENGINE: return
         pt = lbe.Vec2f(scene_pt.x(), scene_pt.y())
-        hits = scene.hit_test_all(pt, canvas.eraser_size/2.0)
+        r = canvas.eraser_size / 2.0
+        # Chisel strokes are asked about here instead: the engine's idea of
+        # where their ink is misses some of it — see CanvasWidget.ink_touched.
+        hits = [o for o in scene.hit_test_all(pt, r)
+                if o.type_name != "highlighter"]
+        for i in range(scene.object_count):
+            o = scene.object_at(i)
+            if (o and o.visible and o.type_name == "highlighter"
+                    and canvas.ink_touched(o, scene_pt.x(), scene_pt.y(), r)):
+                hits.append(o)
         affects_media = canvas.object_eraser_affects_media
         for obj in hits:
             oid_str = str(obj.id)
@@ -2368,6 +2408,8 @@ class InputHandler:
         mean anything, which is guaranteed here: Dual Pen won't unlock without
         it (see InputCalibration.dual_pen_available).
         """
+        if self._drawing:
+            return          # the pen is mid-stroke: the tip in use is ITS tip
         cls = self._classify_touch(tp)
         if cls == "eraser":
             self._active_tip = "back"

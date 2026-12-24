@@ -2,8 +2,8 @@
 import_progress.py — Frameless modal progress dialog + background workers
                      for media imports (PPT + PDF).
 
-PowerPoint COM and PyMuPDF rendering both block the calling thread for many
-seconds (even minutes for large decks). Doing that on the GUI thread freezes
+PowerPoint blocks the calling thread for many seconds (even minutes for large
+decks), and copying a big PDF off a slow pendrive takes a while too. Doing that on the GUI thread freezes
 the app. This module wraps each render path in a QThread, exposes progress
 signals, and shows a small frameless dialog with a progress bar.
 
@@ -89,11 +89,6 @@ class PptImportWorker(_BaseImportWorker):
     """Runs the full PPT import (copy original → render WEBP cache via
     PowerPoint COM)."""
 
-    def __init__(self, library, source: Path, parent=None,
-                 with_animations: bool = False):
-        super().__init__(library, source, parent)
-        self._with_animations = bool(with_animations)
-
     def run(self) -> None:
         try:
             def cb(msg: str, frac: float) -> None:
@@ -103,9 +98,7 @@ class PptImportWorker(_BaseImportWorker):
                     raise RuntimeError("Import cancelled by user.")
 
             self.progress.emit("Storing original…", 0.0)
-            item = self._library.import_file(
-                self._source, on_progress=cb,
-                with_animations=self._with_animations)
+            item = self._library.import_file(self._source, on_progress=cb)
             if item is None:
                 self.failed.emit("Import failed (see log).")
                 return
@@ -146,10 +139,9 @@ class RenderWorker(_BaseImportWorker):
     (it only names the dialog); ``item_id`` is what gets rendered."""
 
     def __init__(self, library, source: Path, parent=None, *,
-                 item_id: str = "", with_animations: bool = False):
+                 item_id: str = ""):
         super().__init__(library, source, parent)
         self._item_id = item_id
-        self._with_animations = bool(with_animations)
 
     def run(self) -> None:
         try:
@@ -160,8 +152,7 @@ class RenderWorker(_BaseImportWorker):
 
             self.progress.emit("Rendering…", 0.0)
             self._library.regenerate_cache(
-                self._item_id, force=True, on_progress=cb,
-                with_animations=self._with_animations)
+                self._item_id, force=True, on_progress=cb)
             item = self._library.get(self._item_id)
             if item is None or item.preview_count == 0:
                 self.failed.emit(getattr(item, "render_error", "") or "failed")
@@ -173,8 +164,7 @@ class RenderWorker(_BaseImportWorker):
             self.failed.emit(str(e))
 
 
-def run_render_with_progress(parent, library, item,
-                             with_animations: bool = False):
+def run_render_with_progress(parent, library, item):
     """Render an unrendered library item with a progress dialog. Returns the
     item (re-read from the library) — check ``preview_count`` and
     ``render_error`` for the outcome."""
@@ -185,8 +175,7 @@ def run_render_with_progress(parent, library, item,
         parent, library, Path(original), RenderWorker,
         "Rendering " + ("PowerPoint" if item.type == "ppt" else "PDF"),
         subtitle=f"Rendering {item.name}",
-        worker_kwargs={"item_id": item.id,
-                       "with_animations": with_animations})
+        worker_kwargs={"item_id": item.id})
     return library.get(item.id)
 
 
@@ -424,68 +413,32 @@ class ImportProgressDialog(QDialog):
 # Convenience helpers — show dialog + run worker + return MediaItem
 # ════════════════════════════════════════════════════════════════════════════
 
-def confirm_large_document(parent, source: Path, *,
-                          kind: str = "document",
-                          page_count: int = 0) -> bool:
-    """Warn before importing a very large document. True = go ahead.
+#: Slides from which importing a deck gets a "this will take a while" first.
+LARGE_DECK_SLIDES = 400
 
-    A four-hundred-page scan is a legitimate thing for a teacher to have,
-    and it is also several minutes of a modal progress dialog. Starting
-    that without saying so is how somebody ends up force-quitting the app
-    two minutes in, believing it has hung — which loses the board they had
-    open as well as the import.
 
-    The estimate is MEASURED on this machine, not derived from the core
-    count: ``estimate_render_seconds`` renders the first page and times it,
-    which is the only way to account for a laptop against a workstation, a
-    text report against a scanned chapter, and a 1920 px board against a
-    4 K one. It costs one page's worth of work — tens to hundreds of
-    milliseconds against the minutes being predicted.
+def confirm_large_deck(parent, source: Path) -> bool:
+    """Warn before importing a very large presentation. True = go ahead.
 
-    Below the threshold, or when the count or the estimate cannot be
-    established, this returns True without saying anything. A warning is
-    only worth interrupting for when there is something real to say.
-    """
-    from ui.util.media_cache import (LARGE_DOCUMENT_PAGES, format_duration,
-                                     estimate_render_seconds)
-    if page_count < LARGE_DOCUMENT_PAGES:
+    PowerPoint has to save the whole deck first, and nobody can say how long
+    that takes: it depends on the deck and the computer. Starting it without
+    a word is how somebody ends up closing the app two minutes in, believing
+    it has hung. A PDF needs no such warning — importing one copies a file."""
+    from ui.util.ppt_renderer import count_ppt_slides
+    n = count_ppt_slides(source)
+    if n < LARGE_DECK_SLIDES:
         return True
-
-    noun = "slides" if kind == "presentation" else "pages"
-    try:
-        seconds = estimate_render_seconds(source, page_count=page_count)
-    except Exception:
-        seconds = None
-
-    if seconds is not None:
-        timing = ("On this computer it should take %s."
-                  % format_duration(seconds))
-    else:
-        # Rather than invent a number. "A while" is honest; a wrong
-        # estimate is worse than none, because the next long import will
-        # not be believed either.
-        timing = "It will take a while."
-
-    nl = "\n\n"
-    body = (
-        "“%s” has %s %s.%s"
-        "%s Every %s is rendered once, up front, so the board can show them "
-        "instantly afterwards — but the import itself cannot be hurried "
-        "along, and LogicBoard will be busy until it finishes.%s"
-        "You can cancel part-way through if you change your mind.%s"
-        "Import it now?"
-        % (source.name, "{:,}".format(page_count), noun, nl,
-           timing, noun[:-1], nl, nl)
-    )
-
     try:
         from ui.panels.aero_alert import AeroAlert
-        reply = AeroAlert.question(
-            parent, "That is a big %s 💯" % kind, body,
-            AeroAlert.Yes | AeroAlert.No, AeroAlert.Yes)
-        return reply == AeroAlert.Yes
+        return AeroAlert.question(
+            parent, "That is a big presentation 💯",
+            f"“{source.name}” has {n:,} slides.\n\n"
+            "PowerPoint has to go through all of them once, so this will take "
+            "a while. You can cancel part-way through if you change your "
+            "mind.\n\nImport it now?",
+            AeroAlert.Yes | AeroAlert.No, AeroAlert.Yes) == AeroAlert.Yes
     except Exception:
-        log.exception("large-document confirmation failed; importing anyway")
+        log.exception("large-deck confirmation failed; importing anyway")
         return True
 
 
@@ -540,31 +493,19 @@ def _run_with_dialog(parent, library, source: Path,
 
 
 def run_ppt_import_with_progress(parent, library,
-                                  source: Path,
-                                  with_animations: bool = False) -> Optional[object]:
+                                  source: Path) -> Optional[object]:
     """Import a PowerPoint file with a progress dialog. Returns the new
     MediaItem on success or None on cancel/failure."""
-    from ui.util.media_cache import count_ppt_slides
-    # Counted from the .pptx's own zip directory rather than by opening the
-    # deck — asking PowerPoint to open a 900-slide file is the very thing
-    # the warning exists to warn about.
-    if not confirm_large_document(parent, source, kind="presentation",
-                                  page_count=count_ppt_slides(source)):
+    if not confirm_large_deck(parent, source):
         return None
-    mode = "with animations" if with_animations else "without animations"
     return _run_with_dialog(
         parent, library, source, PptImportWorker, "Importing PowerPoint",
-        subtitle=f"Importing {source.name} — {mode}",
-        worker_kwargs={"with_animations": with_animations})
+        subtitle=f"Importing {source.name}")
 
 
 def run_pdf_import_with_progress(parent, library,
                                   source: Path) -> Optional[object]:
     """Import a PDF file with a progress dialog. Returns the new MediaItem
     on success or None on cancel/failure."""
-    from ui.util.media_cache import count_pdf_pages
-    if not confirm_large_document(parent, source, kind="PDF",
-                                  page_count=count_pdf_pages(source)):
-        return None
     return _run_with_dialog(parent, library, source,
                              PdfImportWorker, "Importing PDF")

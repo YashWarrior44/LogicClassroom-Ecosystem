@@ -512,7 +512,7 @@ def setup_logging() -> None:
     # ("failed to import MicImagePlugin: No module named 'olefile'"), which
     # is normal and drowns the log we actually read when something breaks.
     for noisy in ("PIL", "PIL.Image", "PIL.PngImagePlugin",
-                  "PIL.TiffImagePlugin", "fitz", "matplotlib",
+                  "PIL.TiffImagePlugin", "matplotlib",
                   "urllib3", "asyncio", "comtypes", "zeroconf"):
         try:
             logging.getLogger(noisy).setLevel(logging.WARNING)

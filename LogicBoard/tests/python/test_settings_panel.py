@@ -63,13 +63,11 @@ def _panel(**kw):
         stylus_calibrated=False,
         eraser_calibrated=False,
         palm_calibrated=False,
-        ppt_animations=False,
         mouse_is_stylus_front=False,
         object_eraser_affects_media=False,
         on_media_eraser_toggle=rec("media"),
         on_autosave_toggle=rec("autosave"),
         on_autosave_interval=rec("interval"),
-        on_ppt_animations=rec("ppt"),
         on_mouse_is_stylus_front=rec("mouse_front"),
         on_touch_mode=rec("mode"),
         on_calibrate_stylus=rec("cal_stylus"),
@@ -178,10 +176,8 @@ def test_autosave_toggle_and_interval_still_work():
 def test_the_remaining_toggles_still_work():
     p, calls = _panel()
     p._media_btn.click();       _app.processEvents()
-    p._ppt_anim_btn.click();    _app.processEvents()
     p._mouse_front_btn.click(); _app.processEvents()
     assert calls.get("media") is True
-    assert calls.get("ppt") is True
     assert calls.get("mouse_front") is True
 
 
@@ -228,9 +224,7 @@ def test_the_small_settings_share_an_others_page():
     from ui.panels.settings_panel import _Switch
     switches = page.findChildren(_Switch)
     assert p._media_btn in switches, "the eraser setting went missing"
-    assert p._ppt_anim_btn in switches, "the PowerPoint setting went missing"
-    assert p._ppt_warn is not None and p._ppt_warn.text(), \
-        "the experimental-import warning was dropped"
+    assert not hasattr(p, "_ppt_anim_btn"), "animation import is back"
 
 
 def test_settings_are_grouped_with_a_heading_and_a_footnote():
@@ -242,7 +236,6 @@ def test_settings_are_grouped_with_a_heading_and_a_footnote():
     page = p._pages["others"]
     texts = [l.text() for l in page.findChildren(QLabel) if l.text()]
     assert any(x == "ERASER" for x in texts), "no section heading"
-    assert any(x == "POWERPOINT" for x in texts)
     assert any("not just ink" in x for x in texts), "no explanatory footer"
 
 
@@ -466,7 +459,7 @@ def test_tappable_rows_are_big_enough_for_a_finger():
         assert b.minimumHeight() >= floor, \
             f"calibration row '{key}' is {b.minimumHeight()}px"
     small = UiScale.px(t.control_h)
-    for b in (p._autosave_btn, p._media_btn, p._ppt_anim_btn,
+    for b in (p._autosave_btn, p._media_btn,
               p._mouse_front_btn):
         assert b.height() >= small, "a toggle is below the control height"
     for b in list(p._mode_btns.values()) + list(p._interval_btns.values()):

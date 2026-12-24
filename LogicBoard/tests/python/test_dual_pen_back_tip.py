@@ -33,6 +33,8 @@ import sys
 import tempfile
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+if os.path.isdir("C:/Windows/Fonts"):       # real widths, not fallback boxes
+    os.environ.setdefault("QT_QPA_FONTDIR", "C:/Windows/Fonts")
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__),
                                                 "..", "..")))
 
@@ -230,7 +232,7 @@ def test_the_back_tip_still_honours_a_non_pen_assignment():
     _touch_stroke(ih, BACK_TIP)
     s = c.current_scene()
     hl = [o for o in s.hit_test_all(lbe.Vec2f(220.0, 200.0), 600.0)
-          if o.type_name == "highlighter"]
+          if o.stroke_width == c.highlighter_height and o.opacity < 0.5]
     assert hl, "back tip set to Highlighter did not commit a highlighter"
 
 
@@ -353,6 +355,115 @@ def test_neither_colour_is_still_the_factory_blue_by_accident():
     c.set_pen_color(QColor(200, 30, 30))
     c.set_dual_pen_color(QColor(30, 30, 200))
     assert c._pen_color.rgb() != c._dual_pen_color.rgb(),         "the two colours are aliased to one value again"
+
+
+# ── write with the pen, scroll with a finger ───────────────────────────────
+
+def _scroll_board(front_source="", style="scroll_list"):
+    from ui.util.input_calibration import ContactProfile
+    c, ih = _board(back_tool="scroll", back_area=900.0)[:2]
+    if front_source:
+        ih._mouse_is_stylus_front = False
+        c._touch_classifier._cal.stylus_profile = ContactProfile(
+            calibrated=True, source=front_source)
+    while c.page_count < 6:
+        c.add_page()
+    c.set_canvas_style(style)
+    c.set_list_scale(0.8)
+    c._ink_before = _ink(c)                     # _board's sample stroke
+    return c, ih
+
+
+def _swipe(ih, diameter, x, y0, y1, steps=12):
+    ih.touch_event(_Touch(QEvent.TouchBegin,
+                          [_Point(1, QPointF(x, y0), "Pressed", diameter)]))
+    for k in range(1, steps + 1):
+        ih.touch_event(_Touch(QEvent.TouchUpdate, [_Point(
+            1, QPointF(x, y0 + (y1 - y0) * k / steps), "Updated", diameter)]))
+    ih.touch_event(_Touch(QEvent.TouchEnd,
+                          [_Point(1, QPointF(x, y1), "Released", diameter)]))
+
+
+def _ink(c):
+    """Strokes added since the board was set up."""
+    return (sum(c.scene_at(i).object_count for i in range(c.page_count))
+            - getattr(c, "_ink_before", 0))
+
+
+def test_a_finger_scrolls_the_list_and_never_draws():
+    """Whatever size the finger: on a board whose front tip arrives as a pen
+    or a click, a touch is never the front tip."""
+    for source in ("", "tablet"):
+        for d in (12.0, _diameter_for(1000.0)):
+            c, ih = _scroll_board(source)
+            x = c.page_rect_on_screen(0).center().x()
+            _swipe(ih, d, x, 400, 200)
+            c.stop_fling()
+            assert c._scroll_y > 150, (source, d, c._scroll_y)
+            assert _ink(c) == 0, "it drew while scrolling"
+
+
+def test_the_front_tip_still_writes_with_scroll_on_the_back():
+    c, ih = _scroll_board("tablet")
+    P = QPointingDevice.PointerType
+    at = c.page_rect_on_screen(0).center()
+    for kind, dx in ((QEvent.TabletPress, 0), (QEvent.TabletMove, 40),
+                     (QEvent.TabletMove, 80), (QEvent.TabletRelease, 80)):
+        ih.tablet_event(_Tablet(kind, QPointF(at.x() + dx, at.y()), P.Pen))
+    assert _ink(c) == 1 and c._scroll_y == 0
+
+
+def test_a_pens_own_back_end_scrolls_too():
+    c, ih = _scroll_board("tablet")
+    P = QPointingDevice.PointerType
+    x = c.page_rect_on_screen(0).center().x()
+    for kind, y in ((QEvent.TabletPress, 400), (QEvent.TabletMove, 300),
+                    (QEvent.TabletMove, 220), (QEvent.TabletRelease, 220)):
+        ih.tablet_event(_Tablet(kind, QPointF(x, y), P.Eraser))
+    c.stop_fling()
+    assert abs(c._scroll_y - 180) < 1 and _ink(c) == 0
+
+
+def test_a_hand_down_while_writing_neither_scrolls_nor_changes_the_tip():
+    c, ih = _scroll_board("tablet")
+    P = QPointingDevice.PointerType
+    at = c.page_rect_on_screen(0).center()
+    ih.tablet_event(_Tablet(QEvent.TabletPress, at, P.Pen))
+    ih.touch_event(_Touch(QEvent.TouchBegin, [
+        _Point(1, QPointF(at.x(), at.y() + 90), "Pressed", _diameter_for(1000.0))]))
+    assert ih._active_tip == "front" and c._scroll_y == 0
+    ih.tablet_event(_Tablet(QEvent.TabletMove, QPointF(at.x() + 60, at.y()), P.Pen))
+    ih.tablet_event(_Tablet(QEvent.TabletRelease, QPointF(at.x() + 60, at.y()), P.Pen))
+    assert c._scroll_y == 0
+
+
+def test_scroll_is_only_a_tool_in_the_scrolling_list():
+    from ui.panels.pen_panel import PenPanel
+    c, ih = _scroll_board("tablet", style="one_page")
+    ih._active_tip = "back"
+    assert ih._current_tool() == "select"
+    c.set_canvas_style("scroll_list")
+    assert ih._current_tool() == "scroll"
+    kw = dict(mode="dual_pen", stylus_calibrated=True, eraser_calibrated=True)
+    assert "scroll" not in PenPanel(None, **kw)._bt_btns
+    p = PenPanel(None, can_scroll=True, dual_back="scroll", **kw)
+    p.show()
+    _app.processEvents()
+    row = list(p._bt_btns.values())
+    assert "scroll" in p._bt_btns
+    assert row[-1].geometry().right() == p._dual_section.width() - 1
+    for b in row:
+        assert b.fontMetrics().horizontalAdvance(b.text()) <= b.width() - 4, b.text()
+
+
+def test_the_choice_survives_a_restart():
+    path = pathlib.Path(tempfile.mkdtemp()) / "cal.json"
+    cal = InputCalibration(path)
+    cal.set_dual_pen(back="scroll", front="scroll")
+    again = InputCalibration(path)
+    again.load()
+    assert again.dual_pen_back == "scroll" and again.dual_pen_front == "pen"
+
 
 if __name__ == "__main__":
     failures = []

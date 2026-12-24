@@ -139,17 +139,128 @@ def test_erased_stroke_does_not_balloon_its_vertex_count():
     assert after <= before + 8, f"{before} -> {after} points"
 
 
-def test_wide_eraser_across_highlighter_stays_highlighter():
+def test_an_old_chisel_highlighter_is_cut_exactly():
+    """From a board saved when highlighters had a chisel nib."""
     c, ih = _canvas()
     s = c.current_scene()
     _highlighter(s, _STRAIGHT, height=35.0)
     _rub(ih, c, _seg((300, 220), (300, 380)), 50.0)
-
-    assert _kinds(s) == {"highlighter": 2}, _kinds(s)
-    assert {round(s.object_at(i).height, 2)
-            for i in range(s.object_count)} == {35.0}
+    assert _kinds(s) == {"polygon": 2}, _kinds(s)
     assert {round(s.object_at(i).opacity, 2)
             for i in range(s.object_count)} == {0.4}
+
+
+# ── what is rubbed out is gone, and nothing else is ─────────────────────────
+
+def _ink_mask(paint, w=900, h=600):
+    """1 where there is ink."""
+    from PySide6.QtGui import QImage, QPainter
+    im = QImage(w, h, QImage.Format_RGB32)
+    im.fill(0)
+    p = QPainter(im)
+    p.setRenderHint(QPainter.Antialiasing, True)
+    paint(p)
+    p.end()
+    return im.convertToFormat(QImage.Format_Grayscale8)
+
+
+def _thick(im, level):
+    """Pixels over ``level`` that are not just a one-pixel edge."""
+    from PySide6.QtGui import QImage
+    small = im.scaled(im.width() // 3, im.height() // 3, Qt.IgnoreAspectRatio,
+                      Qt.SmoothTransformation).convertToFormat(
+                          QImage.Format_Grayscale8)
+    return 9 * sum(1 for v in bytes(small.constBits()) if v > level)
+
+
+def test_what_is_rubbed_out_is_gone_and_nothing_else_is():
+    """Counted in pixels, over every pen there is. Strokes used to be put
+    back together from their centreline when the eraser lifted, at their full
+    thickness: ink came back where it had just been rubbed out."""
+    import random
+    from PySide6.QtGui import QColor, QPainter
+    for tool, sizes in (("pen", (3, 10, 30)), ("highlighter", (15, 35, 60)),
+                        ("brush", (12, 30, 60))):
+        for seed in range(9):
+            r = random.Random(seed * 7 + len(tool))
+            c, ih = _canvas()
+            c.set_tool(tool)
+            size = sizes[seed % 3]
+            (c.set_pen_width if tool == "pen"
+             else getattr(c, "set_%s_height" % tool))(size)
+            x, y = r.uniform(80, 200), r.uniform(200, 400)
+            turns = r.choice((3.0, 9.0, 38.0))
+            pts = [QPointF(x + 4 * i, y + 80 * math.sin(i / 120 * turns))
+                   for i in range(120)]
+            c.begin_live_stroke(is_highlighter=tool == "highlighter",
+                                is_brush=tool == "brush")
+            for q in pts:
+                c.add_live_point(q)
+            ih._commit_stroke(tool)
+            scene = c.current_scene()
+
+            def ink(p, _s=scene, _c=c):
+                for i in range(_s.object_count):
+                    _c._render_object(p, _s.object_at(i))
+            before = _ink_mask(ink)
+            level = max(bytes(before.constBits())) // 2
+            mid, a = pts[r.randrange(20, 100)], r.uniform(0, 6.28)
+            rad = r.choice((12, 25, 50))
+            path = [(mid.x() + math.cos(a) * d, mid.y() + math.sin(a) * d)
+                    for d in range(-80, 81, 10)]
+            _rub(ih, c, path, rad * 2.0)
+
+            def rubbed(p, colour, grow, _path=path, _rad=rad):
+                p.setPen(Qt.NoPen)
+                p.setBrush(colour)
+                for u, v in zip(_path, _path[1:]):
+                    p.drawPath(eg.capsule_path(*u, *v, _rad + grow))
+
+            def left(p):
+                # Everything but the rubbed area painted out.
+                ink(p)
+                p.setCompositionMode(QPainter.CompositionMode_Multiply)
+                p.drawImage(0, 0, _ink_mask(
+                    lambda q: rubbed(q, QColor("white"), -2)))
+            assert _thick(_ink_mask(left), level) == 0, (
+                tool, size, seed, "ink left where it was rubbed out")
+
+            def lost(p):
+                p.drawImage(0, 0, before)
+                p.setCompositionMode(QPainter.CompositionMode_Difference)
+                p.drawImage(0, 0, _ink_mask(ink))
+                p.setCompositionMode(QPainter.CompositionMode_SourceOver)
+                rubbed(p, QColor("black"), 2)
+            gone = _thick(_ink_mask(lost), level)
+            # A thin pen stroke ends in its round cap: a corner either side.
+            assert gone <= (size * size if tool == "pen" and size <= 12 else 9), (
+                tool, size, seed, "%d px went that were not touched" % gone)
+
+
+def test_a_wrong_merge_is_noticed_and_done_again():
+    """QPainterPath.simplified() now and then drops a stretch of a thick
+    stroke. It is made to, here."""
+    from PySide6.QtGui import QPainterPath
+    c, _ih = _canvas()
+    _pen(c.current_scene(), _STRAIGHT, width=40.0)
+    region = c.erase_region_for(c.current_scene().object_at(0))
+    region.subtract_capsule((300, 100, 300, 500, 20.0))
+    whole = eg.path_area(region.merged())
+    real, asked = eg._pixels_apart, []
+
+    def once_wrong(a, b):
+        asked.append(1)
+        return 999 if len(asked) == 1 else real(a, b)
+    eg._pixels_apart = once_wrong
+    try:
+        again = region.merged()
+    finally:
+        eg._pixels_apart = real
+    assert len(asked) == 2
+    assert abs(eg.path_area(again) - whole) < 2.0
+    hole = QPainterPath()
+    hole.addRect(100, 250, 60, 60)
+    assert real(region.composite(), region.composite().subtracted(hole)) > 1000
 
 
 def test_second_rub_over_erased_ink_splits_again():

@@ -524,8 +524,6 @@ class SettingsPanel(QDialog):
         on_media_eraser_toggle: Optional[Callable[[bool], None]] = None,
         on_autosave_toggle: Optional[Callable[[bool], None]] = None,
         on_autosave_interval: Optional[Callable[[int], None]] = None,
-        ppt_animations: bool = False,
-        on_ppt_animations: Optional[Callable[[bool], None]] = None,
         canvas_style: str = "one_page",
         on_canvas_style: Optional[Callable[[str], None]] = None,
         zoom_sensitivity: float = 1.0,
@@ -574,8 +572,6 @@ class SettingsPanel(QDialog):
         self._media_eraser_enabled = object_eraser_affects_media
         self._autosave_enabled = autosave_enabled
         self._autosave_interval = autosave_interval_min
-        self._ppt_animations = bool(ppt_animations)
-        self._on_ppt_animations = on_ppt_animations
         self._canvas_style = (canvas_style if canvas_style in
                               ("one_page", "scroll_list") else "one_page")
         self._on_canvas_style = on_canvas_style
@@ -1167,31 +1163,6 @@ class SettingsPanel(QDialog):
             footer="If on, the object eraser also deletes images and "
                    "PowerPoint slides — not just ink."))
 
-        self._ppt_anim_btn = self._toggle_button()
-        self._update_ppt_anim_btn()
-        self._ppt_anim_btn.clicked.connect(self._toggle_ppt_animations)
-        self._ppt_warn = QLabel(
-            "⚠  Animation import is experimental — it's underdeveloped, "
-            "can be imperfect, and is much slower (it waits out every animation "
-            "on every slide). Leave this OFF unless you really need "
-            "build-by-build slides. 😅")
-        self._ppt_warn.setWordWrap(True)
-        self._ppt_warn.setStyleSheet(f"""
-            color: {t.warning_text}; font-size: {sc(t.font_caption)}px;
-            background: {t.warning_bg};
-            border: 1px solid {t.warning_border};
-            border-radius: {sc(t.radius_sm)}px; padding: {sc(t.space_sm)}px;
-        """)
-        warn_row = QWidget()
-        wl = QVBoxLayout(warn_row)
-        wl.setContentsMargins(sc(t.space_lg), sc(t.space_md),
-                              sc(t.space_lg), sc(t.space_md))
-        wl.addWidget(self._ppt_warn)
-        lay.addWidget(self._group(
-            [self._row("Import animations", "", self._ppt_anim_btn), warn_row],
-            header="PowerPoint",
-            footer="Renders each click/build state when importing a .pptx."))
-
         # ---- PDF & PowerPoint files ---------------------------------------
         # LogicBoard is registered for both (see util/file_association), but
         # WHICH app opens them is the user's call — Windows protects that
@@ -1736,16 +1707,6 @@ class SettingsPanel(QDialog):
 
     def _update_mouse_front_btn(self) -> None:
         self._mouse_front_btn.setChecked(bool(self._mouse_is_stylus_front))
-
-    def _toggle_ppt_animations(self) -> None:
-        click_sound.play_click()
-        self._ppt_animations = not self._ppt_animations
-        self._update_ppt_anim_btn()
-        if self._on_ppt_animations:
-            self._on_ppt_animations(self._ppt_animations)
-
-    def _update_ppt_anim_btn(self) -> None:
-        self._ppt_anim_btn.setChecked(bool(self._ppt_animations))
 
     def _update_autosave_btn(self) -> None:
         self._autosave_btn.setChecked(bool(self._autosave_enabled))

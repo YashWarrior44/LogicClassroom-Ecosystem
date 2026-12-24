@@ -40,6 +40,7 @@ from PySide6.QtWidgets import (QColorDialog, QDialog, QFrame, QGridLayout,
                                QStackedWidget, QVBoxLayout, QWidget)
 
 from ui.canvas import shape_geometry as sg
+from ui.panels.panel_parts import Swatch
 from ui.theme.ink_palette import DEFAULT_SHAPE_COLOR, SHAPE_COLORS
 from ui.theme.theme_manager import theme_mgr
 from ui.util.aero import apply_aero, enable_shadow, prepare_aero_widget
@@ -56,6 +57,7 @@ SHAPE_DEFS = sg.SHAPES_2D + sg.SHAPES_3D
 _TILE_2D = 88          # reference px; the 3D tiles are derived from it
 _DOT = 30              # a colour-column swatch
 _GAP = 8
+_CAP_PAD = 5           # clear space either side of a caption
 _ROWS_2D = 4
 _ROWS_3D = 3
 
@@ -67,11 +69,29 @@ def _grid_size():
     return w, h
 
 
+def _caption_px(labels, width: int) -> int:
+    """The largest caption size at which EVERY label fits on one line.
+
+    One size for the whole grid, so the names line up as a set. Measured
+    bold, because the selected tile's is, and in the app's own font: a fixed
+    size that suited "Cube" pushed "Triangular Prism" and "Hexagonal Prism"
+    out of their tiles on the board."""
+    sc = UiScale.px
+    probe = QLabel()
+    for px in range(sc(11), sc(7), -1):
+        probe.setStyleSheet(f"font-size: {px}px; font-weight: 700;")
+        probe.ensurePolished()
+        fm = probe.fontMetrics()
+        if all(fm.horizontalAdvance(s) <= width for s in labels):
+            return px
+    return max(1, sc(7))
+
+
 class _ShapeTile(QPushButton):
-    """Icon over a caption that may wrap to two lines ("Triangular Prism")."""
+    """Icon over a one-line caption."""
 
     def __init__(self, kind: str, label: str, w: int, h: int, icon_px: int,
-                 selected: bool):
+                 selected: bool, caption_px: int):
         super().__init__()
         self.kind = kind
         self.setFixedSize(w, h)
@@ -80,7 +100,7 @@ class _ShapeTile(QPushButton):
         sc = UiScale.px
         t = theme_mgr.tokens
         v = QVBoxLayout(self)
-        v.setContentsMargins(sc(4), sc(8), sc(4), sc(6))
+        v.setContentsMargins(sc(_CAP_PAD), sc(8), sc(_CAP_PAD), sc(6))
         v.setSpacing(sc(4))
         icon = QLabel()
         icon.setAlignment(Qt.AlignCenter)
@@ -90,13 +110,13 @@ class _ShapeTile(QPushButton):
         v.addWidget(icon, 1)
         cap = QLabel(label)
         cap.setAlignment(Qt.AlignHCenter | Qt.AlignTop)
-        cap.setWordWrap(True)
         cap.setAttribute(Qt.WA_TransparentForMouseEvents, True)
         cap.setStyleSheet(
             f"color: {t.text_primary if selected else t.text_secondary};"
-            f"font-size: {sc(11)}px; font-weight: {700 if selected else 500};"
+            f"font-size: {caption_px}px; font-weight: {700 if selected else 500};"
             f"background: transparent; border: none;")
         v.addWidget(cap)
+        self.caption = cap
         self.setStyleSheet(f"""
             QPushButton {{
                 background: {t.accent_selected_bg if selected else t.tile_grad};
@@ -213,7 +233,7 @@ class ShapesPanel(QDialog):
         for i, (name, c) in enumerate(SHAPE_COLORS):
             if i:
                 v.addStretch(1)
-            b = QPushButton()
+            b = Swatch()
             b.setFixedSize(d, d)
             b.setCursor(Qt.PointingHandCursor)
             b.setToolTip(name)
@@ -221,7 +241,7 @@ class ShapesPanel(QDialog):
             self._color_btns.append((b, QColor(c)))
             v.addWidget(b, 0, Qt.AlignHCenter)
         v.addStretch(1)
-        self._custom_btn = QPushButton("+")
+        self._custom_btn = Swatch("+")
         self._custom_btn.setFixedSize(d, d)
         self._custom_btn.setCursor(Qt.PointingHandCursor)
         self._custom_btn.setToolTip("Custom colour…")
@@ -240,25 +260,24 @@ class ShapesPanel(QDialog):
             on = (c.red(), c.green(), c.blue()) == rgb
             matched |= on
             luma = 0.299 * c.red() + 0.587 * c.green() + 0.114 * c.blue()
-            b.setText("✓" if on else "")
+            b.set_mark("✓" if on else "", t.swatch_tick_dark if luma > 150
+                       else t.swatch_tick_light)
             b.setStyleSheet(f"""
                 QPushButton {{
                     background: rgb({c.red()}, {c.green()}, {c.blue()});
                     border-radius: {r}px;
                     border: {sc(3) if on else 1}px solid
                             {t.accent if on else t.swatch_ring};
-                    color: {t.swatch_tick_dark if luma > 150 else t.swatch_tick_light};
-                    font-size: {sc(13)}px; font-weight: 900;
                 }}
                 QPushButton:hover {{ border: {sc(3)}px solid {t.accent}; }}
             """)
+        self._custom_btn.set_mark("+", t.swatch_tick_light)
         self._custom_btn.setStyleSheet(f"""
             QPushButton {{
                 background: {t.swatch_custom_grad};
                 border-radius: {r}px;
                 border: {sc(3) if not matched else 1}px solid
                         {t.accent if not matched else t.swatch_ring};
-                color: {t.swatch_tick_light}; font-size: {sc(16)}px; font-weight: 900;
             }}
             QPushButton:hover {{ border: {sc(3)}px solid {t.accent}; }}
         """)
@@ -318,9 +337,12 @@ class ShapesPanel(QDialog):
         g.setVerticalSpacing(sc(_GAP))
         g.setAlignment(Qt.AlignTop | Qt.AlignLeft)
         self._tiles = getattr(self, "_tiles", {})
+        cap_px = _caption_px([label for _k, label in items],
+                             tw - 2 * sc(_CAP_PAD) - 4)
         for i, (kind, label) in enumerate(items):
             tile = _ShapeTile(kind, label, tw, th, icon_px,
-                              selected=(kind == self._current))
+                              selected=(kind == self._current),
+                              caption_px=cap_px)
             tile.clicked.connect(lambda _c=False, k=kind, l=label: self._fire(k, l))
             self._tiles[kind] = tile
             r, c = divmod(i, cols)

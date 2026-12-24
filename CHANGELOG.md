@@ -1,5 +1,61 @@
 # Changelog
 
+## LogicBoard 3.2.0
+
+### LogicBoard
+
+**PDF and PowerPoint**
+- PDFs are now **drawn from the PDF itself**, not turned into pictures first.
+  Pages are sharp at any size, a 1000-page book imports in a moment, and it
+  adds only its own size to the board. Drawing happens in a separate process,
+  so a heavy page cannot freeze the board.
+- PowerPoint decks work the same way, from one PDF made by PowerPoint.
+- Boards saved before this open and look as they did. A board with a PDF or
+  a deck added by this version **needs this version or later**: an older one
+  shows those pages blank.
+- Importing PowerPoint with its animations is gone. Every slide comes in
+  complete.
+- Landscape documents are fitted to the page; portrait ones fill its width.
+- **Open with LogicBoard** can add to the board that is already open, saved
+  or not, and has layout controls.
+- The Media Manager shows tall pages and photos whole, in cards their shape.
+- The slides of a placed deck can be turned again after its board is reopened.
+
+**Pages**
+- The scrolling page list no longer redraws its pages to scroll, so it is
+  much smoother, above all on a 4K board.
+- The page list opens with one whole page fitted to the screen, clear of the
+  toolbar, and stays fitted until somebody zooms it.
+- Prev, Next and the pages panel glide to the start of the page.
+- A **scroll handle** on the right edge replaces the thin scroll bar: one
+  size however long the board, always there when there is something to
+  scroll. Drag it to go anywhere, or tap an arrow to move a screen. A
+  finger on it scrolls and never writes.
+- Page cards take the shape of their page.
+- Cards no longer vanish when pages are flicked, dragged or deleted quickly.
+
+**Writing and erasing**
+- Dual Pen's back tip can be **Scroll**, in the scrolling page list: write
+  with the pen, scroll with a finger.
+- The lasso and selection lines are clean, thick and sharp, with no tint.
+- The **highlighter** is now a thick pen you can see through: the same width
+  whichever way it goes, with round ends. Older highlights look as they did.
+- **Erasing is exact.** What is rubbed out stays out and nothing beside it
+  goes. Thick pens, highlighters and brushes used to be rebuilt when the
+  eraser lifted, which brought some of the ink back and lost some elsewhere.
+- The eraser reaches all of a brush stroke, and the object eraser no longer
+  takes one it only came near.
+- Palm calibration works on boards that report a hand as a pen's eraser.
+
+**Look**
+- The Drawing Tool and Eraser panels are tidied: everything on one set of
+  edges, icons and names centred, six back tips in two readable rows, and a
+  brush that looks like a brush.
+- Square eraser tiles, a slightly smaller toolbar, and 3D shape names that
+  fit their tiles.
+- The toolbar stays on the screen when the page count grows, and the shape
+  button shows the whole name of its shape.
+
 ## LogicBoard 3.1.4 · LogicShare 1.1.3
 
 The whole ecosystem is now free and open source under the GPL-3.0, and all

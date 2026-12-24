@@ -27,8 +27,8 @@ All three work entirely on the local network. Nothing goes through a server.
   eraser, two-finger pan and zoom, and stylus calibration for both tips.
 - **Pages** — multi-page boards with a pages panel: drag a page to reorder
   it, insert one between any two, delete with one tap.
-- **Media** — import PDFs, images and PowerPoint decks (slides step through
-  their click animations); set any page or a whole deck as the background.
+- **Media** — import PDFs (drawn from the PDF itself, sharp at any size),
+  images and PowerPoint decks; set any page or a whole deck as the background.
 - **Boards** are single `.lb` files that open by double-click.
 - **Updates** itself from this repository's releases, asking first.
 

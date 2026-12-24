@@ -39,7 +39,8 @@ __all__ = ["prune_bundle", "pe_imports", "unresolved_imports"]
 
 # Files and folders (relative to the PySide6 package dir) that the two apps
 # never load. Image formats: PNG is built in; JPEG, WebP, GIF, ICO and SVG
-# stay — boards hold photos, the page cache is WebP, the icons are SVG.
+# stay — boards hold photos, page previews are WebP, the icons are SVG.
+# Qt6Pdf is LogicBoard's PDF engine: there QtPdf imports it, so it is kept.
 _QT_CANDIDATES = [
     "opengl32sw.dll",                     # software GL fallback; we paint with QPainter
     "Qt6Quick.dll", "Qt6QuickWidgets.dll", "Qt6Qml.dll", "Qt6QmlModels.dll",

@@ -239,6 +239,16 @@ class ThemeTokens:
     tool_btn_bg:        str = ("qlineargradient(x1:0, y1:0, x2:0, y2:1, "
                                "stop:0 rgba(255, 255, 255, 0.09), "
                                "stop:1 rgba(255, 255, 255, 0.03))")
+    # The board's scroll handle is PAINTED as such a tile, and a painter needs
+    # its colours one by one: the sheen above, and a stronger edge, because it
+    # lies on the desk rather than on the toolbar.
+    handle_sheen_top:    str = "rgba(255, 255, 255, 0.09)"
+    handle_sheen_bottom: str = "rgba(255, 255, 255, 0.03)"
+    handle_edge_top:     str = "rgba(255, 255, 255, 0.38)"
+    handle_edge_bottom:  str = "rgba(255, 255, 255, 0.19)"
+    # Its arrows: those of assets/icons/prev.svg and next.svg.
+    handle_arrow_top:    str = "rgb(103, 232, 249)"
+    handle_arrow_bottom: str = "rgb(8, 145, 178)"
     # Hover is noticeably brighter so the button lights up under a finger.
     tool_btn_hover:     str = "rgba(255, 255, 255, 0.14)"
     tool_btn_active_bg: str = ("qlineargradient(x1:0, y1:0, x2:0, y2:1, "

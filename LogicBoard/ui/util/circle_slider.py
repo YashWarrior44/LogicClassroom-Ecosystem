@@ -103,19 +103,17 @@ class CircleHandleSlider(QSlider):
             p.setRenderHint(QPainter.Antialiasing, True)
             cy = self.height() / 2.0
             gh = float(self._groove_h)
-            x0, tw = self._track()
             hx = self._handle_x()
 
             p.setPen(Qt.NoPen)
-            # groove (full track) — translucent
+            # Groove, edge to edge: it lines up with what is above and below
+            # it, and at either end the knob covers the last of it exactly.
             p.setBrush(_qc(t.slider_groove))
-            p.drawRoundedRect(QRectF(x0, cy - gh / 2, tw, gh), gh / 2, gh / 2)
+            p.drawRoundedRect(QRectF(0, cy - gh / 2, self.width(), gh),
+                              gh / 2, gh / 2)
             # filled portion up to the handle — accent colour
-            fill_w = max(0.0, hx - x0)
-            if fill_w > 0:
-                p.setBrush(_qc(t.slider_sub_page))
-                p.drawRoundedRect(QRectF(x0, cy - gh / 2, fill_w, gh),
-                                  gh / 2, gh / 2)
+            p.setBrush(_qc(t.slider_sub_page))
+            p.drawRoundedRect(QRectF(0, cy - gh / 2, hx, gh), gh / 2, gh / 2)
 
             r = self._handle_d / 2.0 - self._border / 2.0
 

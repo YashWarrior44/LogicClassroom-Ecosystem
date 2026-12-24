@@ -56,7 +56,7 @@ from ui.panels.pages_panel import PagesPanel
 from ui.util.thumbnail_manager import ThumbnailManager
 from ui.util.aero import apply_dark_titlebar, enable_shadow
 from ui.util import imports as imports_util
-from ui.util import media_import
+from ui.util import pdf_pages
 from ui.util.media_library import MediaLibrary, MediaItem
 from ui.util.import_progress import (
     run_ppt_import_with_progress,
@@ -144,6 +144,7 @@ class MainWindow(QWidget):
         # Page thumbnail manager (RAM/CPU-optimised, disk-cached in temps/).
         self._thumb_manager = ThumbnailManager(self._canvas, self)
         self._thumb_manager.start()
+        self._canvas.previews_stale.connect(self._refresh_stale_previews)
         # Live current-page preview: on every committed change the manager
         # refreshes the OPEN page's thumbnail within ~150 ms (debounced).
         # Other pages are still handled by the 5-second periodic tick.
@@ -205,6 +206,9 @@ class MainWindow(QWidget):
         self._toolbar_bottom_margin = UiScale.px(20)   # in step with the smaller toolbar
         self._toolbar.show()
         self._position_toolbar()
+        for group in (self._toolbar.left, self._toolbar.center,
+                      self._toolbar.right):
+            group.content_resized.connect(self._position_toolbar)
         # The toolbar must NOT pass mouse clicks through to the canvas — Qt
         # widgets are opaque to events by default; we set this explicitly for
         # clarity (no WA_TransparentForMouseEvents).
@@ -634,7 +638,7 @@ class MainWindow(QWidget):
         panel.show_right_side()
 
     def _goto_page(self, index: int) -> None:
-        self._canvas.goto_page(index)
+        self._canvas.goto_page(index, animate=True)
         self._update_page_display()
 
     def _delete_page(self, index: int) -> None:
@@ -758,7 +762,6 @@ class MainWindow(QWidget):
             on_add_object=self._media_add_object,
             on_reset_background=self._media_reset_background,
             get_background_info=self._media_background_info,
-            on_background_step=self._media_background_set_step,
             on_media_deleted=self._media_deleted,
             on_remove_from_board=self._media_remove_from_board,
             on_render=self._media_render,
@@ -782,7 +785,7 @@ class MainWindow(QWidget):
             return
         from ui.util.import_progress import run_render_with_progress
         item = run_render_with_progress(
-            self, lib, item, with_animations=self._input_cal.ppt_animations)
+            self, lib, item)
         if item is None:
             AeroAlert.warning(self, "Couldn't render 💀",
                               "The original file is missing from this board.")
@@ -834,9 +837,7 @@ class MainWindow(QWidget):
             ext = src.suffix.lower()
             try:
                 if ext in (".ppt", ".pptx"):
-                    item = run_ppt_import_with_progress(
-                        self, lib, src,
-                        with_animations=self._input_cal.ppt_animations)
+                    item = run_ppt_import_with_progress(self, lib, src)
                 elif ext == ".pdf":
                     item = run_pdf_import_with_progress(self, lib, src)
                 else:
@@ -866,7 +867,7 @@ class MainWindow(QWidget):
             self._add_image_object(rel, abs_path)
         elif item.type == "pdf":
             if selected_index >= 0:
-                # Single page → image object referencing the cached SVG/WEBP.
+                # Single page → image object.
                 p = lib.page_path(item, selected_index)
                 if p is not None:
                     rel = self._relpath_from_board(p)
@@ -890,7 +891,7 @@ class MainWindow(QWidget):
                 # the animation step controls instead of a flat final image.
                 self._add_ppt_object_from_item(item, start_slide=selected_index)
             else:
-                # Whole deck → ONE navigable PPT object (with build steps).
+                # Whole deck → ONE navigable PPT object.
                 self._add_ppt_object_from_item(item)
 
         self._canvas.invalidate_cache()
@@ -957,7 +958,7 @@ class MainWindow(QWidget):
             slide = max(0, selected_index)
             # Default to animation step 0 (the INITIAL presentation state).
             # The Media Manager controls then navigate between cached steps.
-            p = lib.step_path(item, slide, 0)
+            p = lib.slide_path(item, slide)
             if p is not None:
                 rel = self._relpath_from_board(p)
 
@@ -990,6 +991,8 @@ class MainWindow(QWidget):
         Every page of one document shares a size, which is why one pair
         answers for all of them.
         """
+        if item.pdf_relpath:
+            return              # its sizes are read all at once, and cached
         size = getattr(item, "page_size", None) or (0, 0)
         if not (len(size) == 2 and size[0] > 0 and size[1] > 0):
             return
@@ -1037,9 +1040,13 @@ class MainWindow(QWidget):
         # Resolve every frame BEFORE touching the board — a half-applied
         # deck with some pages backed and some blank is worse than none.
         rels: list[str] = []
-        for idx in range(max(0, item.preview_count)):
+        if item.pdf_relpath and (lib.page_path if item.type == "pdf"
+                                 else lib.slide_path)(item, 0) is not None:
+            rels = [pdf_pages.page_ref(item.pdf_relpath, i)
+                    for i in range(item.preview_count)]
+        for idx in range(0 if rels else max(0, item.preview_count)):
             p = (lib.page_path(item, idx) if item.type == "pdf"
-                 else lib.step_path(item, idx, 0))
+                 else lib.slide_path(item, idx))
             if p is None:
                 continue
             rel = self._relpath_from_board(p)
@@ -1084,8 +1091,8 @@ class MainWindow(QWidget):
         # engine exposes, so it is used only to reach the length the mapping
         # needs and never to choose a destination.
         needed = start + len(rels)
-        while self._canvas.page_count < needed:
-            self._canvas.add_page()
+        if self._canvas.page_count < needed:
+            self._canvas.add_page(needed - self._canvas.page_count)
 
         # Which page each frame actually landed on — needed to invalidate
         # exactly those previews below.
@@ -1099,9 +1106,10 @@ class MainWindow(QWidget):
                 logging.error("whole-media bg: board is %d pages, needed %d",
                               self._canvas.page_count, needed)
                 break
-            self._canvas.goto_page(page_i)
-            scene = self._canvas.current_scene()
-            stack = self._canvas.current_stack()
+            # Written to where it is, not visited: going to a page measures the
+            # board to find it, and a thousand visits took nineteen seconds.
+            scene = self._canvas.scene_at(page_i)
+            stack = self._canvas.stack_at(page_i)
             if scene is None or stack is None:
                 continue
             # Record the fit BEFORE the image lands so the first paint already
@@ -1211,6 +1219,12 @@ class MainWindow(QWidget):
             except Exception:
                 logging.exception("pages panel refresh after media delete")
 
+    def _refresh_stale_previews(self, _pages) -> None:
+        """A PDF page a preview was waiting for has been drawn."""
+        panel = self._active_panel
+        if panel is not None and hasattr(panel, "refresh_previews"):
+            panel.refresh_previews()
+
     # ---- Background info + reset (Media Manager) -------------------
     def _media_background_info(self) -> dict:
         """Describe the current page's background for the Media Manager's
@@ -1224,32 +1238,7 @@ class MainWindow(QWidget):
         rel = scene.bg_image or ""
         info = self._media_library().describe_background(rel)
         info["has_bg"] = True
-        # Animation step info for PPT-slide backgrounds (None for others).
-        anim = self._media_library().background_anim_info(rel)
-        if anim and anim.get("total_steps", 1) > 1:
-            info["anim"] = anim
         return info
-
-    def _media_background_set_step(self, item_id: str, slide: int, step: int) -> None:
-        """Swap the page background to a different cached animation step of the
-        same PPT slide. No rendering — just points the background at the
-        already-cached WEBP for that step."""
-        lib = self._media_library()
-        item = lib.get(item_id)
-        if item is None or item.type != "ppt":
-            return
-        max_step = item.anim_counts[slide] if 0 <= slide < len(item.anim_counts) else 0
-        step = max(0, min(step, max_step))
-        p = lib.step_path(item, slide, step)
-        if p is None:
-            return
-        rel = self._relpath_from_board(p)
-        scene = self._canvas.current_scene()
-        stack = self._canvas.current_stack()
-        if scene is not None and stack is not None and rel:
-            stack.push_set_background(scene, rel)
-            self._canvas.invalidate_cache()
-            self._canvas.mark_dirty()
 
     def _media_reset_background(self) -> None:
         """Clear the page's background, restoring the default."""
@@ -1282,12 +1271,10 @@ class MainWindow(QWidget):
 
     # ---- Add PPT object from a MediaItem ---------------------------
     def _add_ppt_object_from_item(self, item: MediaItem, start_slide: int = 0) -> None:
-        """Create a navigable PptObject backed by the SVG/WEBP build-step
-        cache. The object starts on ``start_slide`` at animation step 0 (the
-        INITIAL presentation state) and ``src`` points at that step's cached
-        file; navigation updates ``src`` to the file for the new (slide, step).
-        No rendering happens at runtime — only a cached-image swap."""
-        if not item.step_files:
+        """Create a navigable PptObject. It opens on ``start_slide``; ``src``
+        points at the slide showing, and navigation swaps it."""
+        first = self._media_library().slide_path(item, 0)
+        if first is None:
             AeroAlert.warning(self, "PowerPoint missing 💀",
                 "That PowerPoint hasn't been rendered yet. Try re-importing it.")
             return
@@ -1299,30 +1286,18 @@ class MainWindow(QWidget):
         if scene is None or stack is None:
             return
 
-        # Size: fit within 70 % of the canvas. Use the FIRST cached file's
-        # natural size if possible (SVG renders sharper to a known ratio).
-        first_step_file = item.step_files[0][0] if item.step_files[0] else None
+        # Size: fit within 70 % of the canvas, in the first slide's shape.
         cw = scene.canvas_width or 1920
         ch = scene.canvas_height or 1080
-        iw, ih = 960, 540
-        if first_step_file:
-            first_abs = lib.item_cache_dir(item) / first_step_file
-            iw, ih = self._natural_size_of(first_abs, (960, 540))
+        iw, ih = self._natural_size_of(first, (960, 540))
         scale = min(cw * 0.7 / iw, ch * 0.7 / ih, 1.0)
         w, h = iw * scale, ih * scale
         ox, oy = (cw - w) / 2.0, (ch - h) / 2.0
 
-        # src = first step of slide 0 (board-relative).
-        first_abs = lib.item_cache_dir(item) / first_step_file if first_step_file else None
-        first_rel = self._relpath_from_board(first_abs) if first_abs else ""
-        ppt = lbe.PptObject(first_rel, lbe.Vec2f(ox, oy), lbe.Vec2f(w, h))
+        ppt = lbe.PptObject(self._relpath_from_board(first),
+                            lbe.Vec2f(ox, oy), lbe.Vec2f(w, h))
         ppt.slide_count = item.preview_count
         ppt.current_slide = max(0, min(int(start_slide), max(0, item.preview_count - 1)))
-        ppt.anim_step = 0
-        try:
-            ppt.anim_counts = list(item.anim_counts)
-        except Exception:
-            pass
 
         # Track the binding (object id → media item id) so navigation can
         # look up the right file later.
@@ -1344,8 +1319,7 @@ class MainWindow(QWidget):
 
     def _resolve_ppt_item(self, ppt_obj) -> Optional[MediaItem]:
         """Find the MediaItem backing a PPT object. Uses the in-memory binding
-        when available; otherwise infers from the object's src path
-        (`media/cache/<id>/...`)."""
+        when available; otherwise by which item its src belongs to."""
         if not hasattr(self, "_ppt_to_item"):
             self._ppt_to_item = {}
         lib = self._media_library()
@@ -1355,14 +1329,9 @@ class MainWindow(QWidget):
             it = lib.get(item_id)
             if it is not None:
                 return it
-        # Fall back: parse src ("media/cache/<id>/...").
-        src = ppt_obj.src or ""
-        prefix = f"{lib.media_dir.name}/{lib.cache_dir.name}/"
-        if src.startswith(prefix):
-            rest = src[len(prefix):]
-            cand_id = rest.split("/", 1)[0]
-            it = lib.get(cand_id)
-            if it is not None:
+        # A reopened board: the binding was not saved, the src was.
+        for it in lib.items():
+            if it.type == "ppt" and self._object_references_item(ppt_obj, it):
                 self._ppt_to_item[oid_key] = it.id
                 return it
         return None
@@ -1376,7 +1345,7 @@ class MainWindow(QWidget):
         Match rule: the object's ``src`` (a board-relative path) either
         equals the item's original file path (images placed from the
         original) OR sits inside the item's cache directory (PDF pages,
-        PPT slides, animation steps).
+        PPT slides).
         """
         try:
             src = (obj.src or "").replace("\\", "/").strip("/")
@@ -1384,6 +1353,7 @@ class MainWindow(QWidget):
             return False
         if not src:
             return False
+        src = pdf_pages.file_of(src)        # a PDF page: the PDF
         orig = (item.original_relpath or "").replace("\\", "/").strip("/")
         cache = (item.cache_dir_relpath or "").replace("\\", "/").strip("/")
         if orig and src == orig:
@@ -1401,6 +1371,7 @@ class MainWindow(QWidget):
             return False
         if not bg:
             return False
+        bg = pdf_pages.file_of(bg)          # a PDF page: the PDF
         orig = (item.original_relpath or "").replace("\\", "/").strip("/")
         cache = (item.cache_dir_relpath or "").replace("\\", "/").strip("/")
         if orig and bg == orig:
@@ -1641,6 +1612,10 @@ class MainWindow(QWidget):
     def _natural_size_of(path: Path, default: tuple) -> tuple:
         """Return (w, h) for an SVG/WEBP/PNG. Falls back to ``default`` on
         failure (e.g. file missing)."""
+        ref = pdf_pages.split_ref(path)
+        if ref is not None:
+            w, h = pdf_pages.page_size(*ref)
+            return (w * 10, h * 10) if w > 0 and h > 0 else default
         path = Path(path)
         if not path.exists():
             return default
@@ -1694,10 +1669,15 @@ class MainWindow(QWidget):
         w, h = 600.0, 400.0
         if source_for_size is not None:
             try:
-                from PySide6.QtGui import QImage
-                img = QImage(str(source_for_size))
-                if not img.isNull():
+                ref = pdf_pages.split_ref(source_for_size)
+                if ref is not None:
+                    # Has no size in pixels: as big as fits, sharp at any.
+                    iw, ih = (v * 100.0 for v in pdf_pages.page_size(*ref))
+                else:
+                    from PySide6.QtGui import QImage
+                    img = QImage(str(source_for_size))
                     iw, ih = img.width(), img.height()
+                if iw > 0 and ih > 0:
                     cw = scene.canvas_width or 1920
                     ch = scene.canvas_height or 1080
                     # Fit within ~60% of canvas while preserving aspect.
@@ -1743,19 +1723,10 @@ class MainWindow(QWidget):
                 logging.debug("select-after-add failed", exc_info=True)
 
     def _import_pdf(self) -> None:
-        """Legacy direct PDF import — runs through the progress dialog so the
-        GUI stays responsive while PyMuPDF renders pages to WEBP."""
+        """Direct PDF import: every page as an object."""
         fpath, _ = QFileDialog.getOpenFileName(
             self, "Import PDF", "", "PDF Files (*.pdf)")
         if not fpath:
-            return
-        try:
-            import fitz   # noqa: F401
-        except ImportError:
-            AeroAlert.warning(
-                self, "PDF support needs PyMuPDF 💀",
-                "PDF import needs PyMuPDF.\n\n"
-                "Install it with:\n    pip install PyMuPDF")
             return
         lib = self._media_library()
         try:
@@ -1767,7 +1738,7 @@ class MainWindow(QWidget):
             AeroAlert.warning(self, "PDF didn't import 💀",
                 "Couldn't read any pages from that PDF. Is the file valid?")
             return
-        # Add each page as an image object pointing at the cache file.
+        # Add each page as an image object.
         for i in range(item.preview_count):
             p = lib.page_path(item, i)
             if p is None:
@@ -1799,9 +1770,7 @@ class MainWindow(QWidget):
             return
         lib = self._media_library()
         try:
-            item = run_ppt_import_with_progress(
-                self, lib, Path(fpath),
-                with_animations=self._input_cal.ppt_animations)
+            item = run_ppt_import_with_progress(self, lib, Path(fpath))
         except Exception as e:
             logging.exception("PPT import failed: %s", e)
             item = None
@@ -1819,11 +1788,9 @@ class MainWindow(QWidget):
         if as_object:
             self._add_ppt_object_from_item(item)
         else:
-            # Each slide as a separate image object (final build step).
+            # Each slide as a separate image object.
             for i in range(item.preview_count):
-                step_idx = (item.anim_counts[i]
-                            if i < len(item.anim_counts) else 0)
-                p = lib.step_path(item, i, step_idx)
+                p = lib.slide_path(item, i)
                 if p is None:
                     continue
                 rel = self._relpath_from_board(p)
@@ -1869,14 +1836,7 @@ class MainWindow(QWidget):
 
         # Can this machine read it at all? Asked BEFORE "where should it
         # go", so nobody picks a board and then hears it was never possible.
-        if ext == ".pdf":
-            try:
-                import fitz   # noqa: F401
-            except ImportError:
-                AeroAlert.warning(self, "PDF support needs PyMuPDF 💀",
-                                  "This copy of LogicBoard can't read PDFs.")
-                return
-        else:
+        if ext != ".pdf":
             try:
                 from ui.util.ppt_renderer import have_powerpoint
             except Exception:
@@ -1888,14 +1848,20 @@ class MainWindow(QWidget):
                 return
 
         self._close_active_panel()
-        from ui.panels.open_into_dialog import OpenIntoDialog, NEW_BOARD
-        choice = OpenIntoDialog.ask(path, self,
-                                    current_board=self._current_lb_path)
+        from ui.panels.open_into_dialog import (OpenIntoDialog, NEW_BOARD,
+                                                OPEN_BOARD)
+        choice, layout = OpenIntoDialog.ask(
+            path, self, current_board=self._current_lb_path,
+            open_pages=self._canvas.page_count)
         if choice is None:
             return
-        if not self._switch_to_board_for(choice, NEW_BOARD):
+        # The open board needs no switching to — and, never having been saved,
+        # may have no path to switch by.
+        if (choice != OPEN_BOARD
+                and not self._switch_to_board_for(choice, NEW_BOARD)):
             return
-        self._import_document_as_pages(path, new_board=(choice == NEW_BOARD))
+        self._import_document_as_pages(path, new_board=(choice == NEW_BOARD),
+                                       layout=layout)
 
     def _switch_to_board_for(self, choice, new_marker) -> bool:
         """Make the chosen board the open one. False if the user backed out
@@ -1921,10 +1887,11 @@ class MainWindow(QWidget):
         except Exception:
             return False
 
-    def _import_document_as_pages(self, path: Path, *, new_board: bool) -> None:
+    def _import_document_as_pages(self, path: Path, *, new_board: bool,
+                                  layout: str = "fit") -> None:
         """Bring a PDF / deck in, one board page per page or slide.
 
-        Into a saved board the pages go AFTER its last page — onto that last
+        Into an existing board the pages go AFTER its last page — onto that last
         page itself only when it is still blank, so a board never ends up
         with an empty page sitting between the old work and the new.
         """
@@ -1933,9 +1900,7 @@ class MainWindow(QWidget):
             if path.suffix.lower() == ".pdf":
                 item = run_pdf_import_with_progress(self, lib, path)
             else:
-                item = run_ppt_import_with_progress(
-                    self, lib, path,
-                    with_animations=self._input_cal.ppt_animations)
+                item = run_ppt_import_with_progress(self, lib, path)
         except Exception:
             logging.exception("Import of %s failed", path)
             item = None
@@ -1955,7 +1920,7 @@ class MainWindow(QWidget):
                 last = self._canvas.page_count - 1
             self._canvas.goto_page(last)
         first = self._canvas.current_page
-        self._media_set_whole_background(item.id, "fit")
+        self._media_set_whole_background(item.id, layout)
         self._canvas.goto_page(first)
         self._update_page_label()
         n = item.preview_count
@@ -1995,8 +1960,7 @@ class MainWindow(QWidget):
             p = lib.page_path(item, 0)
             rel = self._relpath_from_board(p) if p else None
         elif item.type == "ppt":
-            step_idx = item.anim_counts[0] if item.anim_counts else 0
-            p = lib.step_path(item, 0, step_idx)
+            p = lib.slide_path(item, 0)
             rel = self._relpath_from_board(p) if p else None
         else:
             rel = None
@@ -2086,32 +2050,7 @@ class MainWindow(QWidget):
         if signature != getattr(self, "_last_sel_signature", None):
             self._selection_menu.rebuild(types)
             self._last_sel_signature = signature
-        self._update_anim_step_label()
         self._position_selection_menu()
-
-    def _update_anim_step_label(self) -> None:
-        """Refresh the 'Animation Step: X / Y' indicator for the selected PPT
-        object (hidden automatically when the current slide has only one
-        cached state). No-op for non-PPT selections."""
-        menu = getattr(self, "_selection_menu", None)
-        if menu is None or not hasattr(menu, "set_anim_step"):
-            return
-        scene = self._canvas.current_scene()
-        ids = self._canvas.get_selected_ids()
-        if scene is None or not ids:
-            menu.set_anim_step(1, 1)
-            return
-        for oid in ids:
-            o = scene.find_mut(oid)
-            if o is not None and o.type_name == "ppt":
-                try:
-                    cur_step = int(getattr(o, "anim_step", 0))
-                    max_step = int(o.anim_count_for_current)
-                except Exception:
-                    cur_step, max_step = 0, 0
-                menu.set_anim_step(cur_step + 1, max_step + 1)
-                return
-        menu.set_anim_step(1, 1)
 
     def _position_selection_menu(self) -> None:
         if self._selection_menu is None:
@@ -2436,18 +2375,7 @@ class MainWindow(QWidget):
         self._position_selection_menu()
 
     def _ppt_nav(self, direction: int) -> None:
-        """Advance/retreat the build-step OR slide of the selected PPT
-        object(s). Mirrors a presenter clicker:
-
-          * forward  → next build step within the current slide; if already
-                       at the last step, advance to the next slide (step 0).
-          * back     → previous build step; if already at step 0, retreat
-                       to the previous slide's final step.
-
-        Undoable via push_set_slide for slide changes; build-step changes are
-        considered cheap UI state and are NOT pushed onto the undo stack
-        (they live on the PptObject directly).
-        """
+        """Next or previous slide of the selected PPT object(s). Undoable."""
         ids = self._canvas.get_selected_ids()
         scene = self._canvas.current_scene()
         stack = self._canvas.current_stack()
@@ -2459,44 +2387,17 @@ class MainWindow(QWidget):
             if o is None or o.type_name != "ppt":
                 continue
             cur_slide = int(o.current_slide)
-            cur_step  = int(getattr(o, "anim_step", 0))
-            cur_max_step = 0
-            try:
-                cur_max_step = int(o.anim_count_for_current)
-            except Exception:
-                cur_max_step = 0
-
-            if direction > 0:
-                if cur_step < cur_max_step:
-                    o.anim_step = cur_step + 1
-                    changed = True
-                elif cur_slide + 1 < o.slide_count:
-                    stack.push_set_slide(scene, oid, cur_slide + 1)
-                    o.anim_step = 0
-                    changed = True
-            else:
-                if cur_step > 0:
-                    o.anim_step = cur_step - 1
-                    changed = True
-                elif cur_slide > 0:
-                    stack.push_set_slide(scene, oid, cur_slide - 1)
-                    # Land on the final build-step of the previous slide.
-                    item = self._resolve_ppt_item(o)
-                    final_step = 0
-                    if item is not None and (cur_slide - 1) < len(item.anim_counts):
-                        final_step = item.anim_counts[cur_slide - 1]
-                    o.anim_step = final_step
-                    changed = True
-
-            self._sync_ppt_src(o)
+            slide = cur_slide + (1 if direction > 0 else -1)
+            if 0 <= slide < o.slide_count:
+                stack.push_set_slide(scene, oid, slide)
+                self._sync_ppt_src(o)
+                changed = True
         if changed:
             self._canvas.invalidate_cache()
             self._canvas.mark_dirty()
-            self._update_anim_step_label()
 
     def _sync_ppt_src(self, ppt_obj) -> None:
-        """Point the PPT object's ``src`` at the cache file for its current
-        (slide, anim_step). Looks up the MediaItem in the board's media
+        """Point the PPT object's ``src`` at its current slide's picture. Looks up the MediaItem in the board's media
         library; falls back to a no-op when the binding can't be resolved
         (the renderer then shows the placeholder)."""
         item = self._resolve_ppt_item(ppt_obj)
@@ -2506,15 +2407,7 @@ class MainWindow(QWidget):
         slide_idx = max(0, int(getattr(ppt_obj, "current_slide", 0)))
         if slide_idx >= item.preview_count:
             slide_idx = item.preview_count - 1
-        step_idx = max(0, int(getattr(ppt_obj, "anim_step", 0)))
-        if slide_idx < len(item.anim_counts):
-            max_step = item.anim_counts[slide_idx]
-            step_idx = min(step_idx, max_step)
-        p = lib.step_path(item, slide_idx, step_idx)
-        if p is None and slide_idx < len(item.step_files) and item.step_files[slide_idx]:
-            # Fall back to the LAST available step for this slide.
-            cache_dir = lib.item_cache_dir(item)
-            p = cache_dir / item.step_files[slide_idx][-1]
+        p = lib.slide_path(item, slide_idx)
         if p is not None:
             try:
                 ppt_obj.src = self._relpath_from_board(p)
@@ -2713,8 +2606,6 @@ class MainWindow(QWidget):
             on_media_eraser_toggle=self._canvas.set_object_eraser_affects_media,
             on_autosave_toggle=self._set_autosave_enabled,
             on_autosave_interval=self._set_autosave_interval,
-            ppt_animations=self._input_cal.ppt_animations,
-            on_ppt_animations=self._set_ppt_animations,
             canvas_style=self._input_cal.canvas_style,
             on_canvas_style=self._set_canvas_style,
             zoom_sensitivity=self._input_cal.zoom_sensitivity,
@@ -2806,6 +2697,7 @@ class MainWindow(QWidget):
             dual_front=self._input_cal.dual_pen_front,
             dual_back=self._input_cal.dual_pen_back,
             on_dual_back_change=self._on_dual_back_change,
+            can_scroll=self._canvas.canvas_style == "scroll_list",
             # Dual Pen needs BOTH tips calibrated. These were never passed, so
             # the panel fell back to its (then permissive) defaults and the
             # lock never engaged — Dual Pen was selectable with nothing
@@ -2897,7 +2789,7 @@ class MainWindow(QWidget):
         new tool, AND persists the choice in InputCalibration so it survives
         a restart. The front tip's assignment is left untouched — it has its
         own controls (the existing pen / highlighter mode buttons)."""
-        VALID = {"pen", "highlighter", "brush", "select", "eraser"}
+        VALID = {"pen", "highlighter", "brush", "select", "eraser", "scroll"}
         if tool_id not in VALID:
             return
         self._input_handler.set_dual_pen_assignment(
@@ -3334,6 +3226,7 @@ class MainWindow(QWidget):
             )
 
             self._canvas.clear_dirty()
+            self._canvas.fit_list(again=True)
             self._canvas.invalidate_cache()
             self._update_title()
             self._update_page_label()
@@ -3459,12 +3352,6 @@ class MainWindow(QWidget):
     def _set_zoom_sensitivity(self, value: float) -> None:
         self._canvas.set_zoom_sensitivity(value)
         self._input_cal.set_zoom_sensitivity(value)
-
-    def _set_ppt_animations(self, enabled: bool) -> None:
-        """Persist the PowerPoint-import animation mode (from Settings)."""
-        self._input_cal.set_ppt_animations(bool(enabled))
-        logging.info("PPT import animations %s.",
-                     "ENABLED" if enabled else "disabled")
 
     def _set_mouse_is_stylus_front(self, enabled: bool) -> None:
         """Persist + apply 'a left click is the stylus front tip'.
@@ -3779,6 +3666,7 @@ class MainWindow(QWidget):
             )
 
             self._canvas.clear_dirty()
+            self._canvas.fit_list(again=True)
             self._canvas.invalidate_cache()
             self._update_title()
             self._update_page_label()

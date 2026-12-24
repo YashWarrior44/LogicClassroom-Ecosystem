@@ -12,12 +12,13 @@ from __future__ import annotations
 
 import logging
 import time
+from bisect import bisect_left, bisect_right
 from typing import Optional, Callable, TYPE_CHECKING
 
 from PySide6.QtWidgets import (
     QDialog, QVBoxLayout, QHBoxLayout, QLabel, QPushButton,
     QScrollArea, QWidget, QFrame, QSizePolicy, QApplication,
-    QGraphicsScene, QGraphicsBlurEffect,
+    QGraphicsScene, QGraphicsBlurEffect, QScroller,
 )
 from PySide6.QtGui import (
     QPainter, QPen, QBrush, QColor, QPixmap, QPainterPath,
@@ -30,6 +31,7 @@ from ui.util.scaling import UiScale
 from ui.util.aero import prepare_aero_widget, apply_aero, enable_shadow
 from ui.util.animations import fade_in
 from ui.util.shadows import _preset_for
+from ui.util.thumbnail_manager import MAX_ASPECT
 from ui.util.audio import click_sound
 from ui.theme.theme_manager import theme_mgr
 
@@ -47,7 +49,7 @@ __all__ = ["PagesPanel"]
 
 # Thumbnail size (px before DPI scaling)
 THUMB_W = 240
-THUMB_H = 135
+THUMB_H = 135               # of a 16:9 page; each card takes its page's shape
 
 
 # ── shadows, baked once ─────────────────────────────────────────────────────
@@ -408,6 +410,9 @@ class PageCard(QFrame):
         )
         thumb_layout.addWidget(self._thumb)
 
+        # What the card is besides its picture, for set_thumb_height.
+        self._chrome_h = header_h + 3 * pad
+
         # Soft shadow on the thumbnail frame too, for a sense of depth —
         # painted by the card itself (paintEvent), not a live effect.
         self._thumb_frame = thumb_frame
@@ -501,6 +506,13 @@ class PageCard(QFrame):
             }}
         """)
 
+    def set_thumb_height(self, h: int) -> None:
+        """Make the picture ``h`` tall and the card to match. The width is
+        the same for every page; a tall page gets a tall card."""
+        if self._thumb_frame.height() != h:
+            self._thumb_frame.setFixedHeight(h)
+            self.setFixedHeight(self._chrome_h + h)
+
     def _sync_controls(self) -> None:
         """Bin and grip only when the board has more than one page."""
         many = self._total > 1
@@ -523,6 +535,7 @@ class PageCard(QFrame):
         especially: it belongs to the page the card USED to be, and leaving
         it would show the wrong preview under the right number.
         """
+        self.reset_gesture()
         if index == self._index and total == self._total \
                 and is_current == self._is_current:
             return
@@ -722,12 +735,27 @@ class PageCard(QFrame):
             return
         self._cancel_hold()
         self._press_live = False        # this can no longer become a tap
-        self._dragging = True
+        # Dragging only if the panel TOOK the card. A second finger on
+        # another card is refused, and a refused card that believed it was
+        # dragging ended the first finger's drag when it was let go.
+        self._dragging = self._on_drag_start(self._index, global_pos) is True
+        if not self._dragging:
+            return
         try:
             click_sound.play_click()
         except Exception:
             pass
-        self._on_drag_start(self._index, global_pos)
+
+    def reset_gesture(self) -> None:
+        """Forget any press, hold or drag in progress. Called when the card
+        is taken out of the list or handed another page: a hold timer still
+        running would pick up whatever page the card shows by then, and a
+        drag flag left on would make it refuse every drag after."""
+        self._cancel_hold()
+        self._press_live, self._press_pos = False, None
+        self._dragging = False
+        if self._grip is not None and self._grip._held:
+            self._grip._set_held(False)
 
     def _drag_move_to(self, global_pos) -> None:
         if self._dragging and self._on_drag_move is not None:
@@ -993,10 +1021,10 @@ class PagesPanel(QDialog):
         # is a single reset rather than five flags to remember.
         self._drag_src: Optional[int] = None      # index picked up
         self._drag_to: Optional[int] = None       # slot it would land in
+        self._drag_heard: float = 0.0             # last time it moved
         self._drag_ghost = None                   # the floating copy
         self._drag_grab_dy: int = 0               # cursor offset inside it
-        self._drag_slot_h: int = 0                # one card + one gap
-        self._drag_top: int = 0                   # y of slot 0 in content
+        self._drag_slot_h: int = 0                # the lifted card + its gap
         self._drag_park_x: Optional[int] = None   # where the lifted card sat
         # The ghost is placed by its CENTRE so its size can animate: it
         # grows as the page is lifted and shrinks back as it lands.
@@ -1103,6 +1131,8 @@ class PagesPanel(QDialog):
         self._scroll.setVerticalScrollBarPolicy(Qt.ScrollBarAsNeeded)
         from ui.util.touch_scroll import setup_scroll
         setup_scroll(self._scroll)   # modern scrollbar + touch flick
+        self._watch_scroller()
+        self._scroll.viewport().installEventFilter(self)
 
         # ── The card stack ────────────────────────────────────────────
         #
@@ -1117,8 +1147,9 @@ class PagesPanel(QDialog):
         # however many already exist, so the cost is entirely the scroll
         # area and the layout managing N children.
         #
-        # Cards are all one size in one column, so which pages are on screen
-        # is arithmetic, and arithmetic does not care how long the board is.
+        # Every card's height follows from its page's shape, so which pages
+        # are on screen is arithmetic, and arithmetic does not care how long
+        # the board is.
         # ``_realise_window`` keeps roughly a viewport's worth either side of
         # what is visible and throws the rest away; ``_cards`` stays a list
         # of page_count entries with None where a card is not currently
@@ -1128,7 +1159,12 @@ class PagesPanel(QDialog):
         # Tall enough to hold a "+ Page" row a finger can hit, between every
         # pair of cards. It was 12 px when the gaps were just spacing.
         self._gap = sc(46)
-        self._card_h = 0            # measured from the first card built
+        self._chrome = 0            # a card's height without its picture
+        # Every page's card: how tall its picture is, how tall it is, and
+        # where it starts. Worked out in _measure, never read off a widget.
+        self._thumb_hs: list = []
+        self._heights: list = []
+        self._tops: list = []
         self._content = _CardStack(self)
         self._content.setStyleSheet("background: transparent;")
 
@@ -1146,6 +1182,36 @@ class PagesPanel(QDialog):
 
         self.setFixedWidth(panel_w)
 
+    def _watch_scroller(self) -> None:
+        """Hear when a flick takes the finger over from a card."""
+        vp = self._scroll.viewport()
+        if QScroller.hasScroller(vp):
+            QScroller.scroller(vp).stateChanged.connect(self._on_scroller_state)
+
+    def _on_scroller_state(self, state) -> None:
+        """The list began to scroll: no card is being pressed any more.
+
+        THE vanishing-card bug. Once the scroller claims a finger it eats
+        the rest of the gesture, release included, so the card underneath
+        still believed it was held. A quick short flick was over before the
+        380 ms hold ran out — and then the hold DID run out, and picked the
+        page up with no finger on it: its card parked out of sight, a copy
+        floating, and nothing left that could ever drop it.
+        """
+        if state in (QScroller.State.Dragging, QScroller.State.Scrolling):
+            for i, card in enumerate(self._cards):
+                if card is not None and i != self._drag_src:
+                    card.reset_gesture()
+
+    def eventFilter(self, obj, event):                  # noqa: N802
+        # A taller window onto the list shows more pages than were built for
+        # the old one. The viewport's own resize, not the panel's: that one
+        # comes before the layout has passed the new size down.
+        if (event.type() == QEvent.Resize and self._cards
+                and not getattr(self, "_rebuilding", False)):
+            self._realise_window()
+        return super().eventFilter(obj, event)
+
     def _on_add_clicked(self):
         click_sound.play_click()
         if self._on_add:
@@ -1159,7 +1225,7 @@ class PagesPanel(QDialog):
 
     def _on_card_delete(self, index: int):
         click_sound.play_click()
-        thumbs = self._snapshot_thumbs()
+        thumbs, where = self._snapshot_thumbs(), self._snapshot_places()
         before = self._canvas.page_count
         if self._on_delete:
             self._on_delete(index)
@@ -1182,17 +1248,15 @@ class PagesPanel(QDialog):
             except Exception as e:
                 logging.debug("thumb cache invalidate failed: %s", e)
         self._rebuild()
+
+        def new_index(j):
+            return None if j == index else (j - 1 if j > index else j)
         # Carry the previews still on screen to the pages they now are, so
         # the column does not flash blank after every delete.
-        self._restore_thumbs(
-            thumbs, lambda j: None if j == index else (j - 1 if j > index else j))
+        self._restore_thumbs(thumbs, new_index)
         # The pages after it start where they were and slide up into the
         # space, rather than the column jumping — the reverse of an insert.
-        for i, card in enumerate(self._cards):
-            if card is not None and i >= index:
-                card.move(card.x(), self._slot_y_abs(i + 1))
-        self._layout_gaps()
-        self._animate_cards()
+        self._glide_from(where, new_index)
 
 
     # ════════════════════════════════════════════════════════════════════
@@ -1208,7 +1272,7 @@ class PagesPanel(QDialog):
     # long board the re-layout cost is paid on every pointer sample.
     #
     # So for the duration of a drag the layout is switched OFF and the cards
-    # are positioned by hand. Every card is the same height, so a slot index
+    # are positioned by hand. Every card's height is known, so a slot's place
     # is just arithmetic, and a single 60 Hz timer eases each card toward the
     # slot it currently belongs in. One timer for the whole list rather than
     # an animation per card: a fifty-page board would otherwise start fifty
@@ -1225,38 +1289,40 @@ class PagesPanel(QDialog):
     _EDGE_ZONE_PX = 48          # how near the edge auto-scroll kicks in
     _EDGE_SPEED = 14            # pixels per frame at the very edge
 
-    def _slot_geometry(self):
-        """(top_y, slot_height) for the card stack, in content coords."""
-        if not self._cards:
-            return 0, 0
-        return self._pad, self._slot_h()
-
-    def _begin_drag(self, index: int, global_pos) -> None:
+    def _begin_drag(self, index: int, global_pos) -> bool:
+        """Pick page ``index`` up. False if it was not taken."""
+        # A drag that has heard nothing for a while when a new one starts has
+        # lost its finger (the system can cancel a touch without a word).
+        # Drop it where it is rather than refuse every drag from now on.
+        now = time.perf_counter()
+        if self._drag_src is not None and now - self._drag_heard > 1.0:
+            self._end_drag(None)
+            return False                # the cards were just re-dealt
         if self._drag_src is not None or not (0 <= index < len(self._cards)):
-            return
+            return False
         if len(self._cards) < 2:
-            return                      # nothing to reorder
+            return False                # nothing to reorder
         card = self._cards[index]
         if card is None:
-            return          # not built, so not on screen, so never grabbed
+            return False    # not built, so not on screen, so never grabbed
+        # The last page may still be landing. Show it now: it is only
+        # revealed when everything settles, and that does not happen while
+        # a drag is on — so it stayed INVISIBLE for the whole next drag.
+        self._reveal_held()
 
         self._drag_src = index
         self._drag_to = index
-        self._drag_top, self._drag_slot_h = self._slot_geometry()
-        self._slide.stop()
+        self._drag_heard = now
+        self._drag_slot_h = self._heights[index] + self._gap
         # The "+ Page" rows step aside while pages are moving: they would sit
-        # in the very gaps the cards are sliding through.
+        # in the very gaps the cards are sliding through. Cards still gliding
+        # from the last change carry on gliding; nothing snaps.
         self._layout_gaps()
-
-        for i, c in enumerate(self._cards):
-            if c is not None:
-                c.move(c.x(), self._slot_y(i))
 
         # The ghost: a picture of the card that is LIFTED off the stack —
         # it grows to _LIFT over a few frames, with a heavier shadow, so it
         # reads as picked up rather than as a copy sliding about. It starts
         # at exactly the card's size and place, so there is no jump.
-        self._discard_drop_ghost()
         ghost = _Ghost(self, card)
         self._ghost_cw, self._ghost_ch = card.width(), card.height()
         top_left = card.mapTo(self, QPoint(0, 0))
@@ -1297,6 +1363,7 @@ class PagesPanel(QDialog):
         # and still very much alive.
         self._drag_park_x = card.x()
         card.move(-10 * max(1, card.width()), card.y())
+        return True
 
     def _place_ghost(self, ghost) -> None:
         """Size and place a ghost from its centre and its scale. The
@@ -1314,18 +1381,16 @@ class PagesPanel(QDialog):
             self, QPoint(0, int(round(self._ghost_cy - self._ghost_ch / 2.0)))).y()
 
     def _slot_y(self, slot: int) -> int:
-        return int(self._drag_top + slot * self._drag_slot_h)
+        """Where the lifted page's top would be, dropped at ``slot``.
 
-    def _target_slot_for(self, card_index: int) -> int:
-        """Where card ``card_index`` should sit while the drag is in
-        progress — i.e. with the dragged page removed and re-inserted at
-        ``_drag_to``."""
-        src, dst = self._drag_src, self._drag_to
-        if src is None or dst is None or card_index == src:
-            return card_index
-        if src < dst:
-            return card_index - 1 if src < card_index <= dst else card_index
-        return card_index + 1 if dst <= card_index < src else card_index
+        Going down, the pages it passes have moved up into the room it left,
+        so it ends where page ``slot`` ENDED; going up, it takes page
+        ``slot``'s place. With cards of different heights those are not
+        multiples of anything."""
+        src = self._drag_src
+        if src is None or slot <= src:
+            return self._tops[slot]
+        return self._tops[slot] + self._heights[slot] - self._heights[src]
 
     def _target_y(self, card_index: int) -> int:
         """Where card ``card_index`` belongs RIGHT NOW: its drag position
@@ -1337,9 +1402,17 @@ class PagesPanel(QDialog):
         every card back over the gap the dragged page was meant to drop
         into, and nothing slid them out again.
         """
-        if self._drag_src is not None:
-            return self._slot_y(self._target_slot_for(card_index))
-        return self._slot_y_abs(card_index)
+        y = self._tops[card_index]
+        src, dst = self._drag_src, self._drag_to
+        if src is None or dst is None or card_index == src:
+            return y
+        # The pages between where it was and where it would go shift by its
+        # own height, whatever theirs are.
+        if src < card_index <= dst:
+            return y - self._drag_slot_h
+        if dst <= card_index < src:
+            return y + self._drag_slot_h
+        return y
 
     def _animate_cards(self) -> None:
         if not self._slide.isActive():
@@ -1459,13 +1532,18 @@ class PagesPanel(QDialog):
 
     def _settled(self) -> None:
         """Everything is where it belongs: show what was held back."""
-        self._discard_drop_ghost()
+        self._reveal_held()
         QTimer.singleShot(0, self._render_thumbnails)
-        for i in sorted(self._reveal_after):
+        self._layout_gaps()
+
+    def _reveal_held(self) -> None:
+        """Show every card an animation was keeping hidden, and drop the
+        landing ghost drawn in its place."""
+        self._discard_drop_ghost()
+        held, self._reveal_after = self._reveal_after, set()
+        for i in sorted(held):
             if 0 <= i < len(self._cards) and self._cards[i] is not None:
                 self._cards[i].show()
-        self._reveal_after = set()
-        self._layout_gaps()
 
     def _retarget_from_ghost(self) -> None:
         """Recompute which slot the dragged card is over, and start the slide.
@@ -1482,10 +1560,12 @@ class PagesPanel(QDialog):
         """
         if self._drag_src is None or self._drag_ghost is None:
             return
-        top_in_content = self._ghost_card_top()
-        slot = int(round((top_in_content - self._drag_top)
-                         / max(1, self._drag_slot_h)))
-        slot = max(0, min(slot, len(self._cards) - 1))
+        # The slot whose top is nearest. They only ever go down the column,
+        # so it is one of the two either side of where the page is held.
+        top, n = self._ghost_card_top(), len(self._cards)
+        slot = min(bisect_left(range(n), top, key=self._slot_y), n - 1)
+        if slot > 0 and top - self._slot_y(slot - 1) <= self._slot_y(slot) - top:
+            slot -= 1
         if slot != self._drag_to:
             self._drag_to = slot
             self._animate_cards()
@@ -1493,6 +1573,7 @@ class PagesPanel(QDialog):
     def _drag_moved(self, global_pos) -> None:
         if self._drag_src is None or self._drag_ghost is None:
             return
+        self._drag_heard = time.perf_counter()
         local = self.mapFromGlobal(global_pos)
         self._ghost_cy = local.y() - self._drag_grab_dy + self._ghost_ch / 2.0
         self._place_ghost(self._drag_ghost)
@@ -1533,10 +1614,12 @@ class PagesPanel(QDialog):
         back to card size while gliding into the slot the page now has, and
         the real card appears under it when it gets there."""
         src, dst = self._drag_src, self._drag_to
+        if src is None:
+            return              # abandoned already (a rebuild took it)
         ghost = self._drag_ghost
         # Keep the ghost: _finish_drag_visuals would throw it away.
         self._drag_ghost = None
-        thumbs = self._snapshot_thumbs()
+        thumbs, where = self._snapshot_thumbs(), self._snapshot_places()
         self._finish_drag_visuals()
         moved = (src is not None and dst is not None and src != dst
                  and self._on_move is not None)
@@ -1555,6 +1638,7 @@ class PagesPanel(QDialog):
                 return j + 1
             return j
         self._restore_thumbs(thumbs, new_index)
+        self._glide_from(where, new_index)
 
         land = dst if moved else src
         if (ghost is not None and land is not None
@@ -1573,6 +1657,34 @@ class PagesPanel(QDialog):
             ghost.hide()
             ghost.deleteLater()
 
+    def _snapshot_places(self) -> tuple:
+        """(scroll position, {page: y}) of the cards as they stand now —
+        mid-glide or not. The lifted card is left out: it is parked."""
+        return (self._scroll.verticalScrollBar().value(),
+                {i: c.y() for i, c in enumerate(self._cards)
+                 if c is not None and i != self._drag_src and not c.isHidden()})
+
+    def _glide_from(self, where: tuple, new_index_of) -> None:
+        """After a rebuild, put each card back where its page stood ON
+        SCREEN and let it glide to its new slot.
+
+        Taken from the real positions rather than worked out from slots, so
+        a second delete or drop while the first is still moving carries on
+        from there instead of jumping. If the change made the list shorter
+        and scrolled it, that shift is allowed for too."""
+        bar, places = where
+        shift = self._scroll.verticalScrollBar().value() - bar
+        for old, y in places.items():
+            i = new_index_of(old)
+            if i is None or not (0 <= i < len(self._cards)):
+                continue
+            card = self._cards[i]
+            if card is not None:
+                card.move(card.x(), y + shift)
+        # Started BEFORE the rows are laid out: they hide while it runs.
+        self._animate_cards()
+        self._layout_gaps()
+
     def _finish_drag_visuals(self) -> None:
         """Put the panel back to rest.
 
@@ -1580,6 +1692,7 @@ class PagesPanel(QDialog):
         abandoned — the panel closing, a rebuild arriving from elsewhere.
         """
         self._slide.stop()
+        self._reveal_held()     # nothing else will, with the slide stopped
         self._edge_scroll.stop()
         self._edge_dir = 0
         if self._drag_ghost is not None:
@@ -1591,6 +1704,7 @@ class PagesPanel(QDialog):
         if self._drag_src is not None and 0 <= self._drag_src < len(self._cards):
             card = self._cards[self._drag_src]
             if card is not None:
+                card.reset_gesture()
                 card.setVisible(True)
                 if self._drag_park_x is not None:
                     card.move(self._drag_park_x, card.y())
@@ -1647,14 +1761,8 @@ class PagesPanel(QDialog):
         of nothing at all.
         """
         # Arithmetic, not a walk over the cards: most of them do not exist.
-        # A click below the last card means "at the end", which is what the
-        # clamp at the bottom gives.
-        n = len(self._cards)
-        if n == 0:
-            return 0
-        slot = self._slot_h()
-        rel = content_y - self._pad + (slot - self._card_h // 2)
-        return max(0, min(n, int(rel // slot)))
+        return bisect_left(range(len(self._tops)), content_y,
+                           key=lambda i: self._tops[i] + self._heights[i] // 2)
 
     def _page_index_at(self, content_y: int) -> int:
         """Which PAGE the point ``content_y`` is over, 0-based.
@@ -1672,8 +1780,7 @@ class PagesPanel(QDialog):
         n = len(self._cards)
         if n == 0:
             return 0
-        i = (int(content_y) - self._pad) // self._slot_h()
-        return max(0, min(n - 1, int(i)))
+        return max(0, bisect_right(self._tops, int(content_y)) - 1)
 
     def _on_gap_insert(self, at: int) -> None:
         """A "+ Page" row was tapped."""
@@ -1699,7 +1806,7 @@ class PagesPanel(QDialog):
         """
         at = int(at)
         before = self._canvas.page_count
-        thumbs = self._snapshot_thumbs()
+        thumbs, where = self._snapshot_thumbs(), self._snapshot_places()
         self._on_insert(at)
         if self._canvas.page_count <= before:
             self._rebuild()                 # nothing was inserted
@@ -1711,17 +1818,13 @@ class PagesPanel(QDialog):
             except Exception:
                 logging.exception("could not open the inserted page")
         self._rebuild()
-        self._restore_thumbs(thumbs, lambda j: j if j < at else j + 1)
-        for i, card in enumerate(self._cards):
-            if card is None:
-                continue
-            if i > at:
-                card.move(card.x(), self._slot_y_abs(i - 1))
-            elif i == at:
-                card.hide()
-                self._reveal_after.add(i)
-        self._layout_gaps()
-        self._animate_cards()
+        def new_index(j):
+            return j if j < at else j + 1
+        self._restore_thumbs(thumbs, new_index)
+        if self._cards[at] is not None:
+            self._cards[at].hide()
+            self._reveal_after.add(at)
+        self._glide_from(where, new_index)
 
     # No right-click menu. Everything it offered is on the cards now — the
     # "+ Page" rows insert, the grip reorders — and on a touch board a
@@ -1735,6 +1838,13 @@ class PagesPanel(QDialog):
         # stays frozen with the layout disabled.
         if self._drag_src is not None:
             self._finish_drag_visuals()
+        # And one arriving mid-GLIDE has to end that too. The recycled cards
+        # come back in another order, each still at its old position; with
+        # the glide running they all slid across one another to sort
+        # themselves out, and a landing ghost was left aiming at a page
+        # number that no longer meant the same page.
+        self._slide.stop()
+        self._reveal_held()
         # Nothing in the stack keeps the keyboard focus through a rebuild:
         # hiding a focused card makes Qt hand the focus on, and the scroll
         # area then scrolls to wherever it went. See PageCard's bin.
@@ -1764,6 +1874,7 @@ class PagesPanel(QDialog):
         # insert re-uses almost all of them.
         for card in self._cards:
             if card is not None:
+                card.reset_gesture()
                 card.hide()
                 self._card_pool.append(card)
         self._cards.clear()
@@ -1781,43 +1892,40 @@ class PagesPanel(QDialog):
 
     # ── virtualisation ──────────────────────────────────────────────
     #
-    # Everything below assumes the stack is a single column of identical
-    # cards, which it is. That makes "where does card i sit" and "which
-    # cards are on screen" pure arithmetic, answerable without building
-    # anything — which is the whole point.
+    # Everything below assumes the stack is a single column of cards whose
+    # heights are known without building them, which they are. That makes
+    # "where does card i sit" and "which cards are on screen" pure
+    # arithmetic, answerable without building anything — which is the point.
 
-    def _slot_h(self) -> int:
-        """Height of one card plus the gap under it."""
-        return max(1, self._card_h + self._gap)
+    def _measure(self) -> None:
+        """Work out every card's height and place from its page's shape.
 
-    def _measure_card(self) -> None:
-        """Learn how tall a card is, by building one and asking.
-
-        Done once per panel. The alternative is a constant, and a constant
+        The part that is not the picture is learnt by building one card and
+        asking, once per panel. The alternative is a constant, and a constant
         would be wrong the moment the card's contents or the UI scale
         change — which is exactly the kind of number that goes stale
         silently and puts every card a few pixels out.
         """
-        if self._card_h:
-            return
-        # ``total`` matters: the card shows "3 / 800", so a probe built with
-        # total=1 is narrower text and a different height — measured, 159 px
-        # against the 170 a real card wants. Getting that wrong puts every
-        # card in the stack 11 px out and moves the drop slot a drag lands
-        # in, which is exactly how it was first caught.
-        total = max(1, len(self._cards) or self._canvas.page_count)
-        probe = PageCard(index=0, total=total, is_current=False,
-                         on_click=lambda *_: None,
-                         on_delete=lambda *_: None, parent=self._content)
-        # minimumHeight() too: the card is setFixedSize, which a layout
-        # hint does not report — the hint said 170 while every card was
-        # really 175, so each card overlapped the gap below it by 5 px and
-        # every slot in a drag was 5 px further out than the last.
-        self._card_h = max(1, probe.sizeHint().height(),
-                           probe.minimumSizeHint().height(),
-                           probe.minimumHeight())
-        probe.setParent(None)
-        probe.deleteLater()
+        n = len(self._cards)
+        if not self._chrome:
+            probe = PageCard(index=0, total=max(2, n), is_current=False,
+                             on_click=lambda *_: None,
+                             on_delete=lambda *_: None, parent=self._content)
+            self._chrome = probe._chrome_h
+            probe.setParent(None)
+            probe.deleteLater()
+        w = UiScale.px(THUMB_W)
+        self._thumb_hs, self._heights, self._tops = [], [], []
+        y = self._pad
+        for i in range(n):
+            pw, ph = self._canvas._page_size(i)
+            aspect = min(MAX_ASPECT, max(0.2, ph / max(1.0, pw)))
+            # The picture sits 2 px inside its frame all round.
+            th = int(round((w - 4) * aspect)) + 4
+            self._thumb_hs.append(th)
+            self._heights.append(self._chrome + th)
+            self._tops.append(y)
+            y += self._chrome + th + self._gap
 
     def _resize_content(self) -> None:
         """Give the stack the height the WHOLE board would need.
@@ -1827,9 +1935,8 @@ class PagesPanel(QDialog):
         otherwise the list would appear to be only as long as the part of
         it that happens to be built.
         """
-        self._measure_card()
-        n = len(self._cards)
-        h = self._pad * 2 + max(0, n * self._card_h + max(0, n - 1) * self._gap)
+        self._measure()
+        h = (self._tops[-1] + self._heights[-1] if self._tops else self._pad) + self._pad
         self._content.setFixedHeight(int(h))
 
     def _visible_range(self) -> tuple:
@@ -1841,11 +1948,10 @@ class PagesPanel(QDialog):
         n = len(self._cards)
         if n == 0:
             return 0, -1
-        slot = self._slot_h()
         top = self._scroll.verticalScrollBar().value()
         vph = max(1, self._scroll.viewport().height())
-        first = max(0, int((top - vph - self._pad) // slot))
-        last = min(n - 1, int((top + 2 * vph - self._pad) // slot))
+        first = max(0, bisect_right(self._tops, top - vph) - 1)
+        last = min(n - 1, bisect_right(self._tops, top + 2 * vph) - 1)
         return first, last
 
     def _realise_window(self) -> None:
@@ -1882,6 +1988,7 @@ class PagesPanel(QDialog):
             for i, card in enumerate(self._cards):
                 if card is None or first <= i <= last or i == keep:
                     continue
+                card.reset_gesture()
                 pool.append(card)
                 self._cards[i] = None
 
@@ -1904,6 +2011,10 @@ class PagesPanel(QDialog):
                         on_drag_end=self._end_drag,
                     )
                 self._cards[i] = card
+                card.set_thumb_height(self._thumb_hs[i])
+                # Straight to its place: a recycled card still has the old
+                # one, and mid-glide it would drift in from there.
+                card.move(self._pad, self._target_y(i))
                 if i not in self._reveal_after:
                     card.show()
 
@@ -1938,17 +2049,17 @@ class PagesPanel(QDialog):
         width and x are fixed here — snapping their y would cut every
         animation short each time the list scrolled.
         """
-        if not self._cards or not self._card_h:
+        if not self._cards or len(self._tops) != len(self._cards):
             return
         w = max(1, self._content.width() - self._pad * 2)
         animating = self._slide.isActive()
-        far = 2 * self._slot_h()
+        far = 2 * max(self._heights)
         for i, card in enumerate(self._cards):
             if card is None:
                 continue
             # The dragged card is parked out of the stack on purpose.
             if self._drag_src is not None and i == self._drag_src:
-                card.resize(w, self._card_h)
+                card.resize(w, self._heights[i])
                 continue
             want = self._target_y(i)
             y = card.y()
@@ -1956,7 +2067,7 @@ class PagesPanel(QDialog):
             # position, not one mid-slide: put it straight where it goes.
             if not animating or abs(y - want) > far:
                 y = want
-            card.setGeometry(self._pad, y, w, self._card_h)
+            card.setGeometry(self._pad, y, w, self._heights[i])
         self._layout_gaps(w)
 
     # ── the "+ Page" rows ──────────────────────────────────────────────
@@ -1998,13 +2109,14 @@ class PagesPanel(QDialog):
             w = max(1, self._content.width() - self._pad * 2)
         show = self._gaps_wanted()
         for i, g in self._gaps.items():
-            g.setGeometry(self._pad, self._slot_y_abs(i) + self._card_h, w, self._gap)
+            g.setGeometry(self._pad, self._tops[i] + self._heights[i], w, self._gap)
             g.setVisible(show)
             if show:
                 g.raise_()
 
     def _slot_y_abs(self, i: int) -> int:
-        return int(self._pad + i * self._slot_h())
+        """Where page ``i``'s card starts, at rest."""
+        return self._tops[i]
 
     def _render_thumbnails(self):
         """Populate thumbnails for the cards that are ACTUALLY ON SCREEN.
@@ -2125,6 +2237,9 @@ class PagesPanel(QDialog):
         if getattr(self, "_rebuilding", False):
             return          # _rebuild realises the window itself when done
         self._realise_window()
+        # However it was scrolled (edge, wheel, scrollbar), the list moved
+        # under a ghost that did not: ask again which slot it is over.
+        self._retarget_from_ghost()
         self._thumb_timer.start(80)
 
     def showEvent(self, event):
@@ -2185,6 +2300,6 @@ class PagesPanel(QDialog):
         # A little above centre, matching the 50 px margin the old call asked
         # for: the page you jumped to should not sit against the top edge.
         bar.setValue(max(0, min(bar.maximum(),
-                                y - max(50, (vph - self._card_h) // 3))))
+                                y - max(50, (vph - self._heights[index]) // 3))))
         self._realise_window()
         self._render_thumbnails()

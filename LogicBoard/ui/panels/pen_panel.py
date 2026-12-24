@@ -37,19 +37,19 @@ from __future__ import annotations
 import math
 from typing import Callable, Optional
 
-from PySide6.QtCore import QEvent, QPoint, QPointF, QSize, Qt
+from PySide6.QtCore import QEvent, QPoint, QPointF, Qt
 from PySide6.QtGui import QBrush, QColor, QPainter, QPainterPath, QPen, QPixmap
 from PySide6.QtWidgets import (QColorDialog, QDialog, QGridLayout, QHBoxLayout,
                                QLabel, QPushButton, QStackedWidget, QToolButton,
                                QVBoxLayout, QWidget)
 
+from ui.panels.panel_parts import Swatch, ToolTile
 from ui.theme.ink_palette import (GRID_COLS, GRID_ROWS, INK_COLORS,
                                   INK_NAMES)
 from ui.theme.theme_manager import theme_mgr
 from ui.util.aero import apply_aero, enable_shadow, prepare_aero_widget
 from ui.util.audio import click_sound
 from ui.util.circle_slider import CircleHandleSlider
-from ui.util.icon_loader import tool_icon
 from ui.util.scaling import UiScale
 
 __all__ = ["PenPanel"]
@@ -111,8 +111,8 @@ _MODES = ("pen", "highlighter", "brush", "dual_pen")
 
 _SIZE_HEADING = {
     "pen":         "PEN WIDTH",
-    "highlighter": "HIGHLIGHTER HEIGHT",
-    "brush":       "BRUSH NIB",
+    "highlighter": "HIGHLIGHTER WIDTH",
+    "brush":       "BRUSH WIDTH",
     "dual_pen":    "FRONT TIP WIDTH",
 }
 
@@ -123,6 +123,9 @@ _BACK_TIPS = (
     ("brush",       "Brush",       "brush"),
     ("eraser",      "Eraser",      "eraser"),
     ("select",      "Select",      "select"),
+    # Only offered in the scrolling page list: write with the pen, scroll
+    # with a finger (which is what the back tip is to a touch board).
+    ("scroll",      "Scroll",      "scroll"),
 )
 
 
@@ -164,6 +167,7 @@ class PenPanel(QDialog):
         dual_front: str = "pen",
         dual_back: str = "select",
         on_dual_back_change: Optional[Callable[[str], None]] = None,
+        can_scroll: bool = False,
         # Dual Pen tells the front tip from the back tip, so it needs BOTH
         # calibrated. False by default: a gate whose default is "open" is
         # not a gate (main_window always passes the real values).
@@ -225,7 +229,11 @@ class PenPanel(QDialog):
         self._on_width = on_width_change
         self._on_color = on_color_change
         self._dual_front = dual_front
-        self._dual_back = dual_back
+        self._back_tips = [b for b in _BACK_TIPS if can_scroll or b[0] != "scroll"]
+        # Saved as Scroll, but there is no list to scroll now: the handler
+        # selects with it (InputHandler._back_tool), so say so.
+        self._dual_back = ("select" if dual_back == "scroll" and not can_scroll
+                           else dual_back)
         self._on_dual_back_change = on_dual_back_change
         self._loading = False
 
@@ -326,26 +334,32 @@ class PenPanel(QDialog):
         self._preview.installEventFilter(self)
         self._strip.addWidget(self._preview)
 
+        # Five back tips stand in a row. Six would each be narrower than a
+        # fingertip, with "Highlighter" in print too small to read, so they
+        # lie in two rows of three.
         self._dual_section = QWidget()
-        row = QHBoxLayout(self._dual_section)
-        row.setContentsMargins(0, 0, 0, 0)
-        row.setSpacing(sc(_BACK_GAP))
-        n = len(_BACK_TIPS)
-        bw = (col_w - (n - 1) * sc(_BACK_GAP)) // n
+        cells = QGridLayout(self._dual_section)
+        cells.setContentsMargins(0, 0, 0, 0)
+        cells.setSpacing(sc(_BACK_GAP))
+        n = len(self._back_tips)
+        self._bt_rows = 2 if n > 5 else 1
+        per = math.ceil(n / self._bt_rows)
+        # Spread to the last pixel, so the row ends where the others do.
+        room = col_w - (per - 1) * sc(_BACK_GAP)
+        widths = [(k + 1) * room // per - k * room // per for k in range(per)]
         self._bt_btns: dict[str, QToolButton] = {}
-        for tool_id, label, icon in _BACK_TIPS:
-            b = QToolButton()
-            b.setText(label)
-            b.setToolTip(f"Back tip: {label}")
-            b.setToolButtonStyle(Qt.ToolButtonTextUnderIcon)
-            b.setIcon(tool_icon(icon, sc(22), t.text_primary))
-            b.setIconSize(QSize(sc(22), sc(22)))
-            b.setCursor(Qt.PointingHandCursor)
+        for k, (tool_id, label, icon) in enumerate(self._back_tips):
+            b = (ToolTile(label, icon, icon_px=20, font_px=10.5, beside=True)
+                 if self._bt_rows > 1 else
+                 ToolTile(label, icon, icon_px=26, font_px=10))
+            b.setToolTip("Back tip: Scroll — write with the pen, scroll the "
+                         "pages with a finger" if tool_id == "scroll"
+                         else f"Back tip: {label}")
             b.clicked.connect(lambda _c=False, tid=tool_id:
                               self._pick_back_tip(tid))
-            b.setFixedWidth(bw)
+            b.setFixedWidth(widths[k % per])
             self._bt_btns[tool_id] = b
-            row.addWidget(b)
+            cells.addWidget(b, k // per, k % per)
         self._strip.addWidget(self._dual_section)
         right.addWidget(self._strip)
         right.addSpacing(sc(12))
@@ -361,7 +375,7 @@ class PenPanel(QDialog):
         self._swatch_px = sw
         self._swatch_btns: list[tuple[QPushButton, QColor]] = []
         for idx, (c, name) in enumerate(zip(INK_COLORS, INK_NAMES)):
-            btn = QPushButton()
+            btn = Swatch()
             btn.setFixedSize(sw, sw)
             btn.setCursor(Qt.PointingHandCursor)
             btn.setToolTip(name)
@@ -370,7 +384,7 @@ class PenPanel(QDialog):
             self._swatch_btns.append((btn, QColor(c)))
             r, cc = divmod(idx, GRID_COLS)
             grid.addWidget(btn, r, cc)
-        self._custom_btn = QPushButton("+")
+        self._custom_btn = Swatch("+")
         self._custom_btn.setFixedSize(sw, sw)
         self._custom_btn.setCursor(Qt.PointingHandCursor)
         self._custom_btn.setToolTip("Custom colour…")
@@ -409,19 +423,16 @@ class PenPanel(QDialog):
         self._strip.setFixedSize(col_w, h)
         self._preview.setFixedSize(col_w, h)
         self._dual_section.setFixedSize(col_w, h)
-        for b in getattr(self, "_bt_btns", {}).values():
-            b.setFixedHeight(h)
+        gap = UiScale.px(_BACK_GAP)
+        for k, b in enumerate(self._bt_btns.values()):
+            low = k >= len(self._bt_btns) // self._bt_rows
+            each = (h - (self._bt_rows - 1) * gap) // self._bt_rows
+            # The odd pixel goes to the lower row.
+            b.setFixedHeight(h - gap - each if low and self._bt_rows > 1
+                             else each)
 
     def _tool_tile(self, label: str, icon: str) -> QToolButton:
-        sc = UiScale.px
-        t = theme_mgr.tokens
-        b = QToolButton()
-        b.setText(label)
-        b.setToolButtonStyle(Qt.ToolButtonTextUnderIcon)
-        b.setIcon(tool_icon(icon, sc(32), t.text_primary))
-        b.setIconSize(QSize(sc(32), sc(32)))
-        b.setCursor(Qt.PointingHandCursor)
-        return b
+        return ToolTile(label, icon, icon_px=34, font_px=11)
 
     def _heading(self, text: str) -> QLabel:
         sc = UiScale.px
@@ -469,12 +480,9 @@ class PenPanel(QDialog):
             return f"""
                 QToolButton {{
                     background: {t.accent_selected_bg if selected else t.tile_grad};
-                    color: {t.text_primary};
                     border: {2 if selected else 1}px solid
                             {t.accent if selected else t.border};
                     border-radius: {sc(16)}px;
-                    font-size: {sc(10.5)}px; font-weight: 700;
-                    padding: {sc(6)}px {sc(2)}px {sc(5)}px {sc(2)}px;
                 }}
                 QToolButton:hover {{
                     background: {t.bg_tile_hover}; border: 2px solid {t.accent};
@@ -496,15 +504,14 @@ class PenPanel(QDialog):
             # arrow cursor, so the tile does not pretend to be clickable.
             self._dual_btn.setStyleSheet(f"""
                 QToolButton {{
-                    background: {t.warning_bg}; color: {t.warning_text};
+                    background: {t.warning_bg};
                     border: 1px solid {t.warning_border};
                     border-radius: {sc(16)}px;
-                    font-size: {sc(10.5)}px; font-weight: 700;
-                    padding: {sc(6)}px {sc(2)}px {sc(5)}px {sc(2)}px;
                 }}
             """)
             self._dual_btn.setCursor(Qt.ArrowCursor)
             self._dual_btn.setText("🔒 Dual Pen")
+            self._dual_btn.set_ink(t.warning_text)
             self._dual_btn.setToolTip(self._lock_msg)
 
         is_dual = mode == "dual_pen"
@@ -515,15 +522,13 @@ class PenPanel(QDialog):
         if is_dual:
             for tid, b in self._bt_btns.items():
                 on = tid == self._dual_back
+                b.set_ink(t.text_primary if on else t.text_secondary)
                 b.setStyleSheet(f"""
                     QToolButton {{
                         background: {t.accent_selected_bg if on else t.tile_grad};
-                        color: {t.text_primary if on else t.text_secondary};
                         border: {2 if on else 1}px solid
                                 {t.accent if on else t.border};
                         border-radius: {sc(12)}px;
-                        font-size: {sc(10)}px; font-weight: 700;
-                        padding: {sc(5)}px {sc(2)}px {sc(4)}px {sc(2)}px;
                     }}
                     QToolButton:hover {{
                         background: {t.bg_tile_hover};
@@ -563,8 +568,7 @@ class PenPanel(QDialog):
         return self._pen_width
 
     def _update_value_label(self) -> None:
-        unit = " px nib" if self._mode == "brush" else " px"
-        self._value_label.setText(f"{self._current_size()}{unit}")
+        self._value_label.setText(f"{self._current_size()} px")
 
     # ================================================================
     # Size
@@ -639,26 +643,25 @@ class PenPanel(QDialog):
             # Fixed-size buttons: a thicker border on the selected one goes
             # INWARD, so it never grows out of line with its neighbours.
             tick = t.swatch_tick_dark if _luma(c) > 150 else t.swatch_tick_light
-            btn.setText("✓" if on else "")
+            btn.set_mark("✓" if on else "", tick)
             btn.setStyleSheet(f"""
                 QPushButton {{
                     background: rgb({c.red()}, {c.green()}, {c.blue()});
                     border-radius: {r}px;
                     border: {sc(3) if on else 1}px solid
                             {t.accent if on else t.swatch_ring};
-                    color: {tick}; font-size: {sc(16)}px; font-weight: 900;
                 }}
                 QPushButton:hover {{ border: {sc(3)}px solid {t.accent}; }}
             """)
         # The custom cell is a colour wheel, and wears the selection ring
         # when the active ink is one the grid does not have.
+        self._custom_btn.set_mark("+", t.swatch_tick_light)
         self._custom_btn.setStyleSheet(f"""
             QPushButton {{
                 background: {t.swatch_custom_grad};
                 border-radius: {r}px;
                 border: {sc(3) if not matched else 1}px solid
                         {t.accent if not matched else t.swatch_ring};
-                color: {t.swatch_tick_light}; font-size: {sc(20)}px; font-weight: 900;
             }}
             QPushButton:hover {{ border: {sc(3)}px solid {t.accent}; }}
         """)
@@ -678,7 +681,7 @@ class PenPanel(QDialog):
         for the largest size every slider allows, so nothing is capped.
 
         A gentle wave rather than a straight bar: it shows the pen's round
-        joins, the highlighter's flat band, and — the one that matters — the
+        joins, how much shows through the highlighter, and what matters most, the
         brush's thick-and-thin, which only appears when the stroke turns."""
         pw, ph = self._preview.width(), self._preview.height()
         if pw <= 0 or ph <= 0:
@@ -714,25 +717,23 @@ class PenPanel(QDialog):
                 p.setBrush(QBrush(QColor(self._brush_color)))
                 p.drawPath(CanvasWidget._chisel_path(
                     pts, h, angle_deg=BRUSH_NIB_ANGLE_DEG))
-            elif self._mode == "highlighter":
-                c = QColor(self._hl_color)
-                c.setAlpha(75)
-                h = float(min(self._hl_height, room))  # fits by build
-                p.setPen(Qt.NoPen)
-                p.setBrush(QBrush(c))
-                p.drawRoundedRect(QPointF(cx - half, cy - h / 2).x(),
-                                  cy - h / 2, 2 * half, h,
-                                  min(8.0, h / 2), min(8.0, h / 2))
             else:
-                w = float(min(self._pen_width, room))
+                hl = self._mode == "highlighter"
+                w = float(min(self._hl_height if hl else self._pen_width, room))
                 path = QPainterPath()
-                pts = wave(max(2.0, (room - w) / 2.0))
+                # The highlighter is the pen again, thick and see-through. Its
+                # wave is kept gentle: that thick, a steep one is a blot.
+                rise = (room - w) / 2.0
+                pts = wave(min(rise, 10.0) if hl else max(2.0, rise))
                 path.moveTo(pts[0])
                 for q in pts[1:]:
                     path.lineTo(q)
                 p.setPen(QPen(self._active_color(), w, Qt.SolidLine,
                               Qt.RoundCap, Qt.RoundJoin))
                 p.setBrush(Qt.NoBrush)
+                if hl:
+                    from ui.canvas.canvas_widget import HIGHLIGHTER_OPACITY
+                    p.setOpacity(HIGHLIGHTER_OPACITY)
                 p.drawPath(path)
         finally:
             p.end()

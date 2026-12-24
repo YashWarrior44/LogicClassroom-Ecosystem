@@ -246,6 +246,97 @@ def test_a_run_full_of_strays_never_reports_a_mixed_set_failure():
     assert "MORE THAN ONE" not in d._instruction.text(), d._instruction.text()
 
 
+
+# ── a palm the board calls the pen's eraser ────────────────────────────────
+
+def _pen(widget, kind, eraser, pos=(80, 80), pressure=0.6):
+    """A tablet event as Qt delivers it, from the tip or the eraser end."""
+    from PySide6.QtCore import QEvent, QPointF, Qt
+    from PySide6.QtGui import QInputDevice, QPointingDevice, QTabletEvent
+    P = QPointingDevice.PointerType
+    dev = QPointingDevice("pen", 1, QInputDevice.DeviceType.Stylus,
+                          P.Eraser if eraser else P.Pen,
+                          QInputDevice.Capability.Position, 1, 1)
+    p = QPointF(*pos)
+    up = kind == QEvent.TabletRelease
+    widget.tabletEvent(QTabletEvent(kind, dev, p, p, pressure, 0, 0, 0, 0, 0,
+                                    Qt.NoModifier, Qt.LeftButton,
+                                    Qt.NoButton if up else Qt.LeftButton))
+    dev.setParent(None)
+    return dev
+
+
+def _rest(d, eraser=True):
+    from PySide6.QtCore import QEvent
+    d._last_sample_at = 0.0
+    _pen(d._capture, QEvent.TabletPress, eraser)
+    _pen(d._capture, QEvent.TabletMove, eraser)
+    _pen(d._capture, QEvent.TabletRelease, eraser)
+
+
+def test_a_palm_reported_as_the_pens_eraser_calibrates():
+    """The smart board's frame sends a resting palm as the digitizer's
+    ERASER. It was recorded as pen input with no size, and refused."""
+    d = _dlg("palm")
+    for _ in range(10):
+        _rest(d)
+    assert d.completed, d._instruction.text()
+    assert d.result_profile.calibrated
+    assert d.result_profile.source == "tablet_eraser"
+    from ui.util.input_calibration import PalmProfile
+    back = PalmProfile.from_dict(d.result_profile.to_dict())
+    assert back.calibrated and back.source == "tablet_eraser", "lost by saving"
+
+
+def test_a_palm_reported_as_the_pen_tip_is_still_refused():
+    """Nothing tells that contact from the front tip, so nothing should."""
+    d = _dlg("palm")
+    for _ in range(10):
+        _rest(d, eraser=False)
+    assert not d.completed
+
+
+def test_a_calibrated_pen_eraser_palm_never_draws():
+    import tempfile
+    from pathlib import Path
+    from PySide6.QtCore import QEvent
+    import logicboard_engine as lbe
+    from ui.canvas.canvas_widget import CanvasWidget
+    from ui.canvas.input_handler import InputHandler
+    from ui.canvas.touch_classifier import TouchClassifier
+    from ui.util.input_calibration import InputCalibration, PalmProfile
+    cal = InputCalibration(Path(tempfile.mkdtemp()) / "settings.json")
+    cal.palm_profile = PalmProfile(calibrated=True, source="tablet_eraser")
+    c = CanvasWidget()
+    c.resize(900, 600)
+    c.set_input_handler(InputHandler(c))
+    c._touch_classifier = TouchClassifier(cal)
+    c.set_tool("pen")
+    c.set_eraser_mode("object")
+
+    def rub(eraser):
+        for kind, x in ((QEvent.TabletPress, 200), (QEvent.TabletMove, 260),
+                        (QEvent.TabletMove, 330), (QEvent.TabletRelease, 330)):
+            _pen(c, kind, eraser, (x, 300))
+    n = lambda: c.current_scene().object_count                # noqa: E731
+    c._touch_mode = "palm_rejection"
+    rub(True)
+    assert n() == 0, "a rejected palm drew"
+    rub(False)
+    assert n() == 1, "the pen tip stopped drawing"
+    rub(True)
+    assert n() == 1, "a rejected palm erased"
+    c._touch_mode = "palm_eraser"
+    rub(True)
+    assert n() == 0, "the palm eraser did not erase"
+    assert not c._palm_erasing
+    # Not calibrated that way: a pen's eraser end is not a palm.
+    cal.palm_profile = PalmProfile()
+    c._touch_mode = "palm_rejection"
+    rub(True)
+    assert n() == 1
+
+
 if __name__ == "__main__":
     failures = []
     for name, fn in sorted(globals().items()):

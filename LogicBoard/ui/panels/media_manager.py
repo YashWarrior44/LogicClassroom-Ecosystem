@@ -22,6 +22,8 @@ import logging
 from pathlib import Path
 from typing import Optional, Callable
 
+from bisect import bisect_right
+
 from PySide6.QtWidgets import (
     QDialog, QVBoxLayout, QHBoxLayout, QLabel, QPushButton, QFrame, QSplitter,
     QScrollArea, QWidget, QGridLayout, QSizePolicy, QMessageBox, QSpacerItem,
@@ -45,7 +47,9 @@ from ui.util.animations import fade_in
 from ui.util.touch_scroll import setup_scroll
 from ui.util.icon_loader import tool_icon
 from ui.util.audio     import click_sound
-from ui.util.media_library import MediaLibrary, MediaItem, human_size
+from ui.util import pdf_pages
+from ui.util.media_library import (MediaLibrary, MediaItem, human_size,
+                                   picture_aspect)
 from ui.theme.theme_manager import theme_mgr
 
 __all__ = ["MediaManagerDialog"]
@@ -101,6 +105,10 @@ def load_scaled_pixmap(path, box_w: int, box_h: int) -> Optional[QPixmap]:
     the caller. Returns None if the file can't be read.
     """
     try:
+        if pdf_pages.split_ref(path) is not None:
+            img = pdf_pages.preview_image(path, box_w, box_h)
+            return (QPixmap.fromImage(img)
+                    if img is not None and not img.isNull() else None)
         from PySide6.QtGui import QImageReader
         reader = QImageReader(str(path))
         reader.setAutoTransform(True)          # honour EXIF orientation
@@ -497,12 +505,25 @@ _PIXMAP_LRU_CAP = 30
 _VISIBILITY_MARGIN_PX = 320
 
 
+#: Taller than this for its width (a till receipt, a web page saved as one
+#: long PDF) and a page is shrunk to fit after all.
+_MAX_ASPECT = 3.0
+
+
+def _tile_height(tile_w: int, path: Path) -> int:
+    """The tile height at which ``path``'s picture fills the tile's width:
+    the picture, plus the header bar and margins _LazyTile leaves round it."""
+    sc = UiScale.px
+    aspect = min(_MAX_ASPECT, max(0.2, picture_aspect(path)))
+    return int(round((tile_w - sc(20)) * aspect)) + sc(40)
+
+
 class _LazyTile(QPushButton):
     """One vertical thumbnail slot. Knows how to render itself on demand
     and how to release the rendered pixmap when scrolled far off-screen."""
 
     def __init__(self, idx: int, path: Path, what: str,
-                 width: int, height: int, parent=None, anim_count: int = 0):
+                 width: int, height: int, parent=None):
         super().__init__(parent)
         self._idx        = idx
         self._path       = path
@@ -536,20 +557,6 @@ class _LazyTile(QPushButton):
         self._header.setAlignment(Qt.AlignLeft | Qt.AlignVCenter)
         self._header.setFixedWidth(width - sc(24))
         self._header.move(sc(12), sc(6))
-
-        # Animation count badge (PPT slides only) — pinned to the FAR RIGHT of
-        # the same header row, e.g. "5 anim". Hidden when the slide has none.
-        if anim_count > 0:
-            bw = sc(96)
-            self._anim_badge = _QLabel(
-                f"{anim_count} anim" + ("s" if anim_count != 1 else ""), self)
-            self._anim_badge.setObjectName("tileBadge")
-            self._anim_badge.setAttribute(Qt.WA_TransparentForMouseEvents, True)
-            self._anim_badge.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
-            self._anim_badge.setFixedWidth(bw)
-            self._anim_badge.move(width - sc(12) - bw, sc(6))
-            # Don't let a long slide label run under the badge.
-            self._header.setFixedWidth(width - sc(24) - bw)
 
         self.setCursor(Qt.PointingHandCursor)
         self.setFixedSize(width, height)
@@ -604,6 +611,11 @@ class _LazyTile(QPushButton):
         self._load_pending = False
         pm = get_pixmap(self._path, self._target_w - UiScale.px(20),
                                      self._target_h - UiScale.px(36))
+        if pm is None and pdf_pages.split_ref(self._path) is not None:
+            # A heavy page, still being drawn. Come back for it.
+            from PySide6.QtCore import QTimer
+            QTimer.singleShot(120, self, lambda: self.ensure_loaded(get_pixmap))
+            return
         if self._spinner is not None:
             self._spinner.hide()
         if pm is not None and not pm.isNull():
@@ -645,12 +657,12 @@ class MediaPreviewView(QScrollArea):
         # Incremental tile build state (see _build_chunk).
         self._pending: list = []
         self._pending_what: str = "page"
-        self._tile_w = self._tile_h = 0
+        self._tile_w = 0
         self._reserve: Optional[QSpacerItem] = None
         self._build_gen: int = 0
-        # Row pitch + y of the first tile — see _update_visibility.
-        self._row_h: int = 0
-        self._origin_y: int = 0
+        # Where every tile starts and ends — see _update_visibility.
+        self._tops: list[int] = []
+        self._heights: list[int] = []
 
         # Pixmap LRU cache — keyed by path string. We use an OrderedDict for
         # cheap O(1) move-to-end semantics on access.
@@ -753,12 +765,14 @@ class MediaPreviewView(QScrollArea):
         )
 
         if path is not None and path.exists():
-            # CAP the preview at a sensible size so it doesn't blow up to
+            # CAP the WIDTH at a sensible size so it doesn't blow up to
             # fill the entire pane on a 4 K display, and decode at that cap
-            # rather than decoding full-res and shrinking afterwards.
+            # rather than decoding full-res and shrinking afterwards. The
+            # height is whatever the picture needs at that width — the pane
+            # scrolls. A height cap shrank every portrait photo to a sliver.
             max_w = min(sc(720), max(sc(320),
                                       self.viewport().width() - sc(60)))
-            max_h = sc(540)
+            max_h = int(max_w * _MAX_ASPECT)
             scaled = load_scaled_pixmap(path, max_w, max_h)
             if scaled is not None and not scaled.isNull():
                 viewer.setPixmap(scaled)
@@ -810,12 +824,14 @@ class MediaPreviewView(QScrollArea):
         )
         self._layout.addWidget(header)
 
-        # Each tile gets the full viewport width (minus padding). We pick a
-        # 16:9 height so PPT / 4:3 PDF previews both look good.
+        # Each tile gets the full viewport width (minus padding), capped so
+        # we don't end up with absurdly huge tiles on a 4 K board.
         avail_w = max(sc(280), self.viewport().width() - sc(48))
-        # Cap so we don't end up with absurdly huge tiles on a 4 K board.
         tile_w  = min(sc(640), avail_w)
-        tile_h  = int(tile_w * 9 / 16)
+        # And the HEIGHT its own page needs at that width. Every tile used to
+        # be 16:9, so a portrait page was shrunk to fit a landscape card and
+        # showed as a small strip with empty card either side of it.
+        self._heights = [_tile_height(tile_w, p) for p in preview_paths]
 
         # One stylesheet parse for the whole list (see _LazyTile's styling note).
         self._apply_tile_qss()
@@ -833,17 +849,20 @@ class MediaPreviewView(QScrollArea):
         # grow under the user's finger while the rest arrive.
         self._pending = list(enumerate(preview_paths))
         self._pending_what = what
-        self._tile_w, self._tile_h = tile_w, tile_h
+        self._tile_w = tile_w
         self._build_gen += 1
-        row_h = tile_h + self._layout.spacing()
         # Tile positions are computed arithmetically rather than read back off
-        # the widgets — see _tile_top(). Every row is the same fixed height, so
-        # the layout can be predicted exactly, and the prediction is available
-        # the instant a tile is created instead of one relayout later.
-        self._row_h = row_h
-        self._origin_y = (self._layout.contentsMargins().top()
-                          + header.sizeHint().height() + self._layout.spacing())
-        self._reserve = QSpacerItem(1, row_h * len(self._pending),
+        # the widgets. Every height is fixed and known, so the layout can be
+        # predicted exactly, and the prediction is available the instant a
+        # tile is created instead of one relayout later.
+        gap = self._layout.spacing()
+        y = (self._layout.contentsMargins().top()
+             + header.sizeHint().height() + gap)
+        self._tops = []
+        for h in self._heights:
+            self._tops.append(y)
+            y += h + gap
+        self._reserve = QSpacerItem(1, self._unbuilt_height(),
                                     QSizePolicy.Minimum, QSizePolicy.Fixed)
         self._layout.addItem(self._reserve)
         self._layout.addStretch()
@@ -854,6 +873,12 @@ class MediaPreviewView(QScrollArea):
     # streaming quickly.
     _BUILD_CHUNK = 8
 
+    def _unbuilt_height(self) -> int:
+        """The room the tiles still to be built will take."""
+        n = len(self._pending)
+        return (sum(self._heights[len(self._heights) - n:])
+                + n * self._layout.spacing()) if n else 0
+
     def _build_chunk(self, gen: int, first: bool = False) -> None:
         """Append the next batch of tiles, then reschedule until done.
 
@@ -862,20 +887,17 @@ class MediaPreviewView(QScrollArea):
         if gen != self._build_gen or not self._pending:
             return
         sc = UiScale.px
-        anim = (self._item.anim_counts
-                if self._item is not None and self._item.type == "ppt" else ())
         # Enough to cover the viewport on the first pass so nothing looks empty.
-        row_h = self._tile_h + self._layout.spacing()
-        n = (max(self._BUILD_CHUNK, self.viewport().height() // max(1, row_h) + 2)
-             if first else self._BUILD_CHUNK)
+        n = self._BUILD_CHUNK
+        if first:
+            n = max(n, bisect_right(self._tops, self.viewport().height()) + 2)
         batch, self._pending = self._pending[:n], self._pending[n:]
 
         # Insert ahead of the reserve spacer + trailing stretch.
         insert_at = self._layout.count() - 2
         for i, p in batch:
-            anim_count = int(anim[i]) if i < len(anim) else 0
             tile = _LazyTile(i, p, self._pending_what,
-                             self._tile_w, self._tile_h, anim_count=anim_count)
+                             self._tile_w, self._heights[i])
             tile.clicked.connect(lambda _, idx=i: self._on_tile_clicked(idx))
             # Centered directly in the column. The old code wrapped every tile
             # in its own QWidget + QHBoxLayout purely to center it, which
@@ -890,7 +912,7 @@ class MediaPreviewView(QScrollArea):
 
         # Give back exactly the height the new tiles now occupy, so the total
         # content height — and therefore the scroll range — never moves.
-        self._reserve.changeSize(1, row_h * len(self._pending),
+        self._reserve.changeSize(1, self._unbuilt_height(),
                                  QSizePolicy.Minimum, QSizePolicy.Fixed)
         self._layout.invalidate()
 
@@ -918,8 +940,6 @@ class MediaPreviewView(QScrollArea):
             f"border: 2px solid {t.accent}; font-weight: 700; }}"
             f"QLabel#tileHeader {{ color: {t.text_primary}; "
             f"font-size: {sc(11)}px; font-weight: 700; background: transparent; }}"
-            f"QLabel#tileBadge {{ color: {t.accent}; "
-            f"font-size: {sc(11)}px; font-weight: 700; background: transparent; }}"
             f"QLabel#tileSpinner {{ color: {t.text_muted}; "
             f"font-size: {sc(12)}px; font-weight: 600; background: transparent; }}"
         )
@@ -930,16 +950,16 @@ class MediaPreviewView(QScrollArea):
     def _update_visibility(self, _value: int = 0) -> None:
         """Render tiles inside / near the viewport; unload tiles far away.
 
-        Tile positions come from the fixed row pitch, NOT from ``tile.y()``.
+        Tile positions come from ``_tops``, NOT from ``tile.y()``.
         Inside a widgetResizable QScrollArea a just-inserted widget reports
         y() == 0 until the area has resized its content and the layout has
         run, so during an incremental build every new tile looked like it sat
         at the top of the viewport and got queued for decoding — silently
         defeating the lazy loading and decoding all N pages on open, the exact
-        cost this class exists to avoid. Every row is the same fixed height,
+        cost this class exists to avoid. The heights are all known up front,
         so the true position is simple arithmetic and is correct the instant a
         tile is created."""
-        if not self._tiles or self._row_h <= 0:
+        if not self._tiles or not self._tops:
             return
         sb       = self.verticalScrollBar()
         view_top = sb.value()
@@ -950,14 +970,12 @@ class MediaPreviewView(QScrollArea):
         visible_top = view_top - _VISIBILITY_MARGIN_PX
         visible_bot = view_bot + _VISIBILITY_MARGIN_PX
 
-        # Solve for the visible index band directly instead of testing all N
-        # tiles on every scroll tick — this now costs the same on a 500-page
-        # PDF as on a 5-page one.
-        span = visible_top - self._origin_y - self._tile_h
-        first = max(0, -(-span // self._row_h) if span > 0 else 0)
-        last  = min(len(self._tiles) - 1,
-                    (visible_bot - self._origin_y) // self._row_h)
-        for i in range(int(first), int(last) + 1):
+        # Find the visible index band directly instead of testing all N tiles
+        # on every scroll tick — this costs the same on a 500-page PDF as on
+        # a 5-page one.
+        first = max(0, bisect_right(self._tops, visible_top) - 1)
+        last  = min(len(self._tiles), bisect_right(self._tops, visible_bot))
+        for i in range(first, last):
             self._tiles[i].ensure_loaded(self._get_pm)
             # We deliberately do NOT unload tiles when they leave the view
             # band — the LRU cache below already caps total decoded
@@ -1051,6 +1069,14 @@ def _load_preview_pixmap(path: Path, target_w: int,
             logger.debug("SVG preview render failed (%s): %s", path, e)
             return None
 
+    if pdf_pages.split_ref(path) is not None:
+        img = pdf_pages.preview_image(path, phys_w, phys_h, wait_ms=60)
+        if img is None:
+            return None                     # not drawn yet
+        pm = QPixmap.fromImage(img)
+        pm.setDevicePixelRatio(dpr)
+        return pm
+
     # Raster: decode DIRECTLY at the downscaled size via QImageReader so we
     # never materialise the full-resolution bitmap in RAM. A 6000×4000 photo
     # would otherwise spike ~100 MB per decode; this keeps each load bounded to
@@ -1125,8 +1151,13 @@ class MediaActionsPanel(QFrame):
     # rebuilt every time it opens, and the choice used to go with it, so a
     # teacher setting a deck of slides as backgrounds re-picked "Stretch"
     # for every one. It lives on the class, not in settings: it lasts until
-    # it is changed or LogicBoard is restarted, then it is "fit" again.
-    _session_layout_mode: str = "fit"
+    # it is changed or LogicBoard is restarted, then the default is back.
+    #
+    # Kept apart for tall media and for the rest, because their defaults
+    # differ (MediaLibrary.default_layout): choosing Stretch for a landscape
+    # deck says nothing about the portrait worksheet opened after it. None
+    # until something is chosen, so the default stands.
+    _session_layouts: dict = {True: None, False: None}
 
     # (item.id, index_or_-1, fit mode). The mode rides along rather than
     # getting its own signal per button: all three do the same thing to the
@@ -1148,9 +1179,8 @@ class MediaActionsPanel(QFrame):
     # the board — no second import.
     render_requested         = Signal(str)
     reset_background_requested = Signal()         # reset page to default bg
-    background_step_requested  = Signal(str, int, int)  # (item_id, slide, step)
 
-    def __init__(self, parent=None):
+    def __init__(self, parent=None, *, library: Optional[MediaLibrary] = None):
         super().__init__(parent)
         self._item: Optional[MediaItem] = None
         self._selected_index: int = -1
@@ -1244,7 +1274,9 @@ class MediaActionsPanel(QFrame):
         # cropped off. "auto" (fill) used to be the default, and it trimmed
         # the edge of every slide whose shape did not match the board — which
         # on a lesson is usually where the slide's footer or a label sits.
-        self._layout_mode: str = MediaActionsPanel._session_layout_mode
+        self._layout_mode: str = "fit"
+        self._library = library
+        self._tall = False          # is the media being shown a tall one?
         self._layout_opts: dict = {}
         self._whole_bg_opts: dict = {}
         # "split" marks the row that is NOT a plain button: the whole-media
@@ -1363,42 +1395,6 @@ class MediaActionsPanel(QFrame):
         # Reserve height so toggling detail text never shifts the layout.
         self._bg_detail_label.setMinimumHeight(sc(16))
         layout.addWidget(self._bg_detail_label)
-
-        # ── Animation step controls (PPT-slide backgrounds with build-steps) ──
-        self._bg_anim = None   # current {item_id, slide, step, total_steps}
-        self._bg_anim_row = QWidget()
-        self._bg_anim_row.setStyleSheet("background: transparent;")
-        _ar = QHBoxLayout(self._bg_anim_row)
-        _ar.setContentsMargins(0, sc(8), 0, 0); _ar.setSpacing(sc(8))
-
-        def _icon_btn(name):
-            b = QPushButton()
-            b.setFixedSize(sc(36), sc(34))
-            b.setCursor(Qt.PointingHandCursor)
-            b.setIcon(tool_icon(name, sc(18), color=t.text_primary))
-            b.setIconSize(QSize(sc(18), sc(18)))
-            b.setStyleSheet(
-                f"QPushButton {{ background-color: {t.card_grad}; "
-                f"border: 1px solid {t.border}; border-radius: {sc(8)}px; }}"
-                f"QPushButton:hover {{ background-color: {t.bg_tile_hover}; "
-                f"border-color: {t.accent}; }}"
-                f"QPushButton:disabled {{ background-color: {t.card_grad}; }}")
-            return b
-
-        self._bg_prev_btn = _icon_btn("prev")
-        self._bg_prev_btn.clicked.connect(self._on_bg_prev)
-        self._bg_next_btn = _icon_btn("next")
-        self._bg_next_btn.clicked.connect(self._on_bg_next)
-        self._bg_anim_label = QLabel("")
-        self._bg_anim_label.setAlignment(Qt.AlignCenter)
-        self._bg_anim_label.setStyleSheet(
-            f"color: {t.text_secondary}; font-size: {sc(12)}px; "
-            f"font-weight: 700; background: transparent;")
-        _ar.addWidget(self._bg_prev_btn)
-        _ar.addWidget(self._bg_anim_label, 1)
-        _ar.addWidget(self._bg_next_btn)
-        self._bg_anim_row.hide()
-        layout.addWidget(self._bg_anim_row)
 
         self._reset_bg_btn = QPushButton("Reset To Default Background")
         self._reset_bg_btn.setMinimumHeight(sc(38))
@@ -1620,7 +1616,7 @@ class MediaActionsPanel(QFrame):
     def _on_layout_mode_picked(self, key: str) -> None:
         click_sound.play_click()
         self._apply_layout_mode(key)
-        MediaActionsPanel._session_layout_mode = self._layout_mode
+        MediaActionsPanel._session_layouts[self._tall] = self._layout_mode
 
     @property
     def layout_mode(self) -> str:
@@ -1752,6 +1748,12 @@ class MediaActionsPanel(QFrame):
             self._show_whole_bg_row(False)
             self._render_btn.hide(); self._render_note.hide()
             return
+
+        default = (self._library.default_layout(item)
+                   if self._library is not None else "fit")
+        self._tall = default == "auto"
+        self._apply_layout_mode(
+            MediaActionsPanel._session_layouts[self._tall] or default)
 
         scope = ""
         if item.type == "image":
@@ -1888,45 +1890,17 @@ class MediaActionsPanel(QFrame):
         self.reset_background_requested.emit()
 
     def set_background_info(self, title: str, detail: str = "",
-                            has_bg: bool = False, anim: dict = None) -> None:
+                            has_bg: bool = False) -> None:
         """Update the Background Information section.
 
         title  — e.g. "PPT Slide 3", "Default Background".
         detail — optional source file name (second line).
         has_bg — whether a non-default background is currently set (enables
                  the reset button).
-        anim   — for PPT-slide backgrounds with build-steps:
-                 {item_id, slide, step, total_steps}. None hides the controls.
         """
         self._bg_title_label.setText(title or "Default Background")
         self._bg_detail_label.setText(detail or "")
         self._reset_bg_btn.setEnabled(bool(has_bg))
-
-        self._bg_anim = anim
-        if anim and anim.get("total_steps", 1) > 1:
-            cur = anim.get("step", 0); total = anim.get("total_steps", 1)
-            self._bg_anim_label.setText(f"Animation Step: {cur + 1} / {total}")
-            self._bg_prev_btn.setEnabled(cur > 0)
-            self._bg_next_btn.setEnabled(cur < total - 1)
-            self._bg_anim_row.show()
-        else:
-            self._bg_anim_row.hide()
-
-    def _on_bg_prev(self):
-        if not self._bg_anim:
-            return
-        click_sound.play_click()
-        self.background_step_requested.emit(
-            self._bg_anim["item_id"], self._bg_anim["slide"],
-            max(0, self._bg_anim["step"] - 1))
-
-    def _on_bg_next(self):
-        if not self._bg_anim:
-            return
-        click_sound.play_click()
-        self.background_step_requested.emit(
-            self._bg_anim["item_id"], self._bg_anim["slide"],
-            self._bg_anim["step"] + 1)
 
     def _on_add(self):
         if self._item is None: return
@@ -1962,7 +1936,6 @@ class MediaManagerDialog(QDialog):
                  on_browse_import:  Optional[Callable[[], Optional[str]]] = None,
                  on_reset_background: Optional[Callable[[], None]] = None,
                  get_background_info: Optional[Callable[[], dict]] = None,
-                 on_background_step: Optional[Callable[[str, int, int], None]] = None,
                  on_media_deleted: Optional[Callable[[str], None]] = None,
                  on_remove_from_board: Optional[Callable[[str], None]] = None,
                  on_render: Optional[Callable[[str], None]] = None):
@@ -1984,7 +1957,6 @@ class MediaManagerDialog(QDialog):
         self._on_browse_import  = on_browse_import
         self._on_reset_background = on_reset_background
         self._get_background_info = get_background_info
-        self._on_background_step = on_background_step
         self._on_media_deleted   = on_media_deleted
         self._on_remove_from_board = on_remove_from_board
         self._on_render = on_render
@@ -2102,7 +2074,7 @@ class MediaManagerDialog(QDialog):
         splitter.addWidget(self._preview)
 
         # RIGHT: actions
-        self._actions = MediaActionsPanel()
+        self._actions = MediaActionsPanel(library=self._library)
         self._actions.set_background_requested.connect(self._on_set_bg)
         self._actions.set_whole_background_requested.connect(self._on_set_whole_bg)
         self._actions.add_object_requested.connect(self._on_add_obj)
@@ -2111,7 +2083,6 @@ class MediaManagerDialog(QDialog):
         self._actions.delete_requested.connect(self._on_delete_media)
         self._actions.render_requested.connect(self._on_render_requested)
         self._actions.reset_background_requested.connect(self._on_reset_bg)
-        self._actions.background_step_requested.connect(self._on_bg_step)
         splitter.addWidget(self._actions)
 
         splitter.setSizes([sc(320), sc(520), sc(280)])
@@ -2238,13 +2209,6 @@ class MediaManagerDialog(QDialog):
                 logger.exception("Reset background failed: %s", e)
         self._refresh_bg_info()
 
-    def _on_bg_step(self, item_id: str, slide: int, step: int) -> None:
-        if self._on_background_step:
-            self._on_background_step(item_id, slide, step)
-        # Re-pull the (now-updated) background description so the counter and
-        # button states reflect the new step.
-        self._refresh_bg_info()
-
     def _refresh_bg_info(self) -> None:
         """Pull the current page background description from the host and push
         it into the Actions panel's Background Information section."""
@@ -2259,7 +2223,6 @@ class MediaManagerDialog(QDialog):
             info.get("title", "Default Background"),
             info.get("detail", ""),
             bool(info.get("has_bg", False)),
-            info.get("anim"),
         )
 
     def _on_add_obj(self, item_id: str, idx: int) -> None:

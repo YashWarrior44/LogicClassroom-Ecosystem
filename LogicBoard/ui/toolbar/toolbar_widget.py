@@ -26,7 +26,7 @@ from dataclasses import dataclass, field
 from typing import Optional, Callable, List
 
 from PySide6.QtWidgets import QWidget, QHBoxLayout
-from PySide6.QtCore import Qt
+from PySide6.QtCore import QEvent, Qt, Signal
 
 from ui.toolbar.tool_button import ToolButton, ToolbarDivider
 from ui.toolbar.page_navigator import PageNavigator
@@ -46,10 +46,11 @@ __all__ = ["ToolbarStack", "ToolbarGroup", "ButtonSpec", "ToolbarWidget"]
 # Config dataclasses
 # ════════════════════════════════════════════════════════════════════════════
 
-# 85 % of the general UI scale: the toolbar sits over the lesson on every
+# 75 % of the general UI scale: the toolbar sits over the lesson on every
 # page, and at full size it took more of the board than its buttons need.
-# Tap targets stay comfortably finger-sized (a 64 px button becomes ~54 px).
-TOOLBAR_SIZE = 0.85
+# Tap targets stay finger-sized (a 64 px button becomes 48 px, the size
+# phones use for a comfortable touch target).
+TOOLBAR_SIZE = 0.75
 
 
 @dataclass
@@ -92,6 +93,11 @@ class ToolbarGroup(QWidget):
     bottom toolbar bar.
     """
 
+    #: What is in it changed size: a page count with another digit, a theme
+    #: with another font. Whoever placed it has to place it again, since a
+    #: window grows to the right and the right-hand group is against the edge.
+    content_resized = Signal()
+
     def __init__(self, spec: GroupSpec, *, parent: QWidget | None = None) -> None:
         super().__init__(
             parent,
@@ -112,6 +118,7 @@ class ToolbarGroup(QWidget):
             logger.debug("toolbar hit catcher failed", exc_info=True)
 
         self._spec = spec
+        self._last_hint = None
         # The toolbar's own size relative to the rest of the UI. Everything in
         # it — buttons, icons, captions, dividers, the page counter, padding —
         # is derived from this one factor, so it shrinks in proportion.
@@ -170,6 +177,17 @@ class ToolbarGroup(QWidget):
             apply_aero(self)
         except Exception as e:
             logger.debug("toolbar %s apply_aero failed: %s", self._spec.object_name, e)
+
+    def event(self, event) -> bool:
+        done = super().event(event)
+        # Compared with the size last asked for, not with the size it is: Qt
+        # has already grown the window by now, and never shrinks it.
+        if event.type() == QEvent.LayoutRequest:
+            hint = self.sizeHint()
+            if hint != self._last_hint:
+                self._last_hint = hint
+                self.content_resized.emit()
+        return done
 
     def showEvent(self, event) -> None:
         super().showEvent(event)

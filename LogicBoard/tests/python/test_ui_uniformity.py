@@ -211,12 +211,10 @@ def test_there_is_exactly_one_scrollbar():
     invisible right up until somebody used the wrong one."""
     from ui.theme.fluent_styles import scrollbar
     from ui.theme.theme_manager import theme_mgr
-    from ui.util.touch_scroll import _scrollbar_qss, canvas_scrollbar_qss
+    from ui.util.touch_scroll import _scrollbar_qss
     a, b, c = _scrollbar_qss(), theme_mgr.scrollbar_stylesheet(), scrollbar()
     assert a == b == c, "the scrollbar stylesheets have diverged again"
     assert "pressed" in a, "the shared scrollbar lost its pressed state"
-    assert "width: 18px" in canvas_scrollbar_qss(18), \
-        "the canvas can no longer widen its bar for finger dragging"
 
 
 def test_the_scrollbar_handle_is_solid_and_answers_a_grab():

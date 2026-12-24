@@ -44,7 +44,7 @@ reason about two different LogicShare versions.
 """
 
 # ── the numbers ──────────────────────────────────────────────────────────
-LOGICBOARD = "3.1.4"
+LOGICBOARD = "3.2.0"
 
 # Windows and Android both. See the note above.
 LOGICSHARE = "1.1.3"

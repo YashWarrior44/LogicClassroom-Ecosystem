@@ -52,6 +52,8 @@ NAV_PAGES_SUBDIR = "nav_pages"
 THUMB_FORMAT  = "WEBP"
 THUMB_EXT     = ".webp"
 THUMB_QUALITY = 92
+#: The tallest preview, as height over width.
+MAX_ASPECT = 3.0
 
 
 class ThumbnailManager(QObject):
@@ -71,6 +73,9 @@ class ThumbnailManager(QObject):
         self._timer = QTimer(self)
         self._timer.setInterval(REFRESH_INTERVAL_MS)
         self._timer.timeout.connect(self._on_tick)
+        stale = getattr(canvas, "previews_stale", None)
+        if stale is not None:
+            stale.connect(self._dirty.update)
 
     # ---- configuration --------------------------------------------------
     def _compute_thumb_size(self):
@@ -222,8 +227,8 @@ class ThumbnailManager(QObject):
         # Only ever re-render the page the user is actually on, and only if it
         # has been marked dirty since the last render (avoids constant work).
         if cur in self._dirty:
-            self._render_and_store(cur)
             self._dirty.discard(cur)
+            self._render_and_store(cur)
 
     # ---- thumbnail access (panel calls this) ----------------------------
     def get_thumbnail(self, page_index: int) -> Optional[QPixmap]:
@@ -243,10 +248,11 @@ class ThumbnailManager(QObject):
         # panel only fetches thumbnails for cards in the viewport, so only
         # what the user can actually see is ever rasterised.
         if int(page_index) in self._dirty:
+            self._dirty.discard(int(page_index))
             fresh = self._render_and_store(page_index)
             if fresh is not None:
-                self._dirty.discard(int(page_index))
                 return fresh
+            self._dirty.add(int(page_index))
             # Render failed (page gone mid-flight?) — fall through and serve
             # whatever we still have rather than showing an empty card.
         # 1. RAM hit.
@@ -259,7 +265,7 @@ class ThumbnailManager(QObject):
         path = self._disk_path(page_index)
         if path is not None and path.exists():
             pm = QPixmap(str(path))
-            if not pm.isNull():
+            if not pm.isNull() and self._fits_page(page_index, pm):
                 self._store_ram(page_index, pm)
                 return pm
         legacy = self._legacy_png_path(page_index)
@@ -317,9 +323,20 @@ class ThumbnailManager(QObject):
         scene = self._canvas.scene_at(page_index)
         if scene is None:
             return None
-        pm = self._render_scene(scene)
+        # Told which page this is a preview of, the canvas can say afterwards
+        # that a PDF page in it was still being drawn. Such a preview is
+        # shown but not kept: previews_stale asks for it again.
+        canvas, mark = self._canvas, ("preview", int(page_index))
+        canvas._pdf_page, canvas._pdf_wait_ms = mark, 60
+        try:
+            pm = self._render_scene(scene, self._page_height(page_index))
+        finally:
+            canvas._pdf_page = None
+            canvas._pdf_wait_ms = canvas._PDF_WAIT_MS
         if pm is None:
             return None
+        if any(mark in pages for pages in canvas._pdf_wanted.values()):
+            return pm
         # Save to disk (best-effort, WEBP).
         path = self._disk_path(page_index)
         if path is not None:
@@ -330,13 +347,34 @@ class ThumbnailManager(QObject):
         self._store_ram(page_index, pm)
         return pm
 
-    def _render_scene(self, scene) -> Optional[QPixmap]:
+    def _page_height(self, page_index: int) -> float:
+        """How far down the page goes: a portrait background runs on below
+        the canvas, and a preview cut off at the canvas lost all of that."""
+        try:
+            return float(self._canvas._page_size(page_index)[1])
+        except Exception:
+            return 0.0
+
+    def _fits_page(self, page_index: int, pm: QPixmap) -> bool:
+        """Is a stored preview the shape its page is now? Ones saved by an
+        older version, or before a background changed, may not be."""
+        try:
+            w, h = self._canvas._page_size(page_index)
+            want = min(MAX_ASPECT, h / w)
+            return abs(pm.height() / pm.width() - want) < 0.03 * want + 0.01
+        except Exception:
+            return True
+
+    def _render_scene(self, scene, page_h: float = 0.0) -> Optional[QPixmap]:
         tw, th = self._thumb_w, self._thumb_h
         cw = scene.canvas_width if scene.canvas_width > 0 else 1920
         ch = scene.canvas_height if scene.canvas_height > 0 else 1080
-        # Fit canvas into the thumbnail, preserving aspect.
+        # The canvas at half the display's size, and as much further down as
+        # the page goes — up to a limit, past which a page is a strip nobody
+        # could read as a preview anyway.
         s = min(tw / cw, th / ch)
-        out_w, out_h = max(1, int(cw * s)), max(1, int(ch * s))
+        out_w = max(1, int(cw * s))
+        out_h = max(1, min(int(max(ch, page_h) * s), int(out_w * MAX_ASPECT)))
 
         pm = QPixmap(out_w, out_h)
         bg = scene.background_color

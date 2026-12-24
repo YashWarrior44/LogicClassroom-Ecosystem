@@ -11,8 +11,8 @@ board.
 
 Measured, on A4 pages rendered at 150 dpi: 8.3 MB per page, and the
 process's working set tracked it almost exactly — 75 MB with the board open,
-275 MB after twenty-four pages. PDFs are imported at up to 3840 px wide
-(``media_cache._MAX_RENDER_WIDTH``), where an A4 page decodes to about
+275 MB after twenty-four pages. On a 4K board a page is drawn up
+to 3840 px wide, where A4 comes to about
 83 MB, so a scanned chapter of thirty pages is 2.5 GB in this one dict.
 
 A teacher does not need page 3 decoded while they are teaching page 27, and

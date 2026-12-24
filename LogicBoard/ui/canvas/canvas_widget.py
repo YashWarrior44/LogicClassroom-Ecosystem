@@ -4,17 +4,20 @@ canvas_widget.py — Central drawing surface for LogicBoard v3.0.
 from __future__ import annotations
 import logging, math, time
 from typing import Optional, TYPE_CHECKING
-from PySide6.QtWidgets import QWidget, QApplication, QScrollBar
+from PySide6.QtWidgets import QWidget, QApplication
 from PySide6.QtGui import (QPainter, QPen, QBrush, QColor, QPixmap, QPainterPath,
-                            QFont, QPolygonF, QTransform, QImageReader)
+                            QFont, QPolygonF, QTransform, QImageReader, QRegion)
 from PySide6.QtCore import (Qt, QPoint, QPointF, QRect, QRectF, QEvent, Signal,
                             QTimer)
 from ui.util.scaling import UiScale
+from ui.canvas.scroll_handle import ScrollHandle
 from ui.util.pixmap_cache import PixmapCache
+from ui.util import pdf_pages
 from ui.util.image_header import image_size_from_header
 from ui.theme.theme_manager import theme_mgr
 import ui.canvas.erase_geometry as eg
 from ui.canvas import shape_geometry as sg
+from ui.canvas.list_tiles import BAND_PX, BandCache, ImageLoader
 
 if TYPE_CHECKING:
     from ui.canvas.input_handler import InputHandler
@@ -36,12 +39,16 @@ ROTATE_HANDLE_RADIUS = 19.0   # radius of the round 🔄 grab handle
 # The tallest highlighter (board px). The pen panel's slider stops here and
 # its preview is built to show this size whole.
 HIGHLIGHTER_MAX_HEIGHT = 60.0
+# A highlighter is a thick pen, this much of it there.
+HIGHLIGHTER_OPACITY = 0.4
 
 
 class CanvasWidget(QWidget):
     page_changed = Signal(int, int)
     dirty_changed = Signal(bool)
     selection_changed = Signal()        # emitted when selection set/cleared
+    #: Previews of these pages were drawn before their PDF pages were ready.
+    previews_stale = Signal(list)
     content_changed = Signal()          # emitted on every committed scene change
     rotating_changed = Signal(bool)     # emitted when rotation starts / ends
                                         # — main_window connects to this so
@@ -265,7 +272,7 @@ class CanvasWidget(QWidget):
         self._rotating: bool = False
         self._highlighter_color = QColor(255, 201, 60)   # Sunflower
         self._highlighter_height = 35.0
-        self._highlighter_alpha = 75
+        self._highlighter_alpha = round(255 * HIGHLIGHTER_OPACITY)
         # Brush pen — the same chisel ribbon, opaque and tilted. Its own
         # colour and size, because it is used for writing rather than
         # marking up and the two want different settings.
@@ -312,6 +319,7 @@ class CanvasWidget(QWidget):
         # when they switch back.
         self._canvas_style = "one_page"
         self._list_scale = 0.35
+        self._list_fit = True        # nobody has zoomed it: see fit_list
         # Memoised page_layout(). It is asked for several times per FRAME —
         # the paint, the scroll clamp, the centre-page sync, and once per
         # live overlay via page_rect_on_screen — and each call now measures
@@ -363,11 +371,38 @@ class CanvasWidget(QWidget):
         self._HOVER_MOVES_TO_TRUST = 3
         self._scene_cache = None; self._cache_dirty = True
         self._cache_dpr = 1.0        # DPR the cache was rasterised at
+        self._cache_scroll = 0.0     # _scroll_y the one-page cache was drawn at
+        # The page list's pictures — see list_tiles.py. The one-page cache
+        # above is a picture of the WINDOW; these are pictures of the PAGES,
+        # which is what lets the list scroll without redrawing anything.
+        self._bands = BandCache()
+        self._page_index: dict = {}  # page -> [(top, bottom, k)] for culling
+        self._loader = ImageLoader(self)
+        self._loader.loaded.connect(self._on_bg_loaded)
+        # Pages of PDFs — see _pdf_picture.
+        self._pdf_have: dict = {}    # src -> widths of it in _pixmap_cache
+        self._pdf_wanted: dict = {}  # src -> pages drawn without it, or with
+        #                              a stand-in of another size
+        self._pdf_wait_ms = self._PDF_WAIT_MS
+        self._pdf_page = None        # the page being drawn, for _pdf_wanted
+        self._pdf_listening = False
+        self._ahead = QTimer(self)
+        self._ahead.setSingleShot(True)
+        self._ahead.timeout.connect(self._render_ahead)
+        self._travel = 1             # last scroll direction, +1 down
+        self._scrolled_at = 0.0      # when scroll_by last moved the view
+        # The glide to a page (Prev/Next, the pages panel): from, to, start.
+        self._glide = None
+        self._glide_names_page = False   # see scroll_a_screen
+        self._glide_timer = QTimer(self)
+        self._glide_timer.setTimerType(Qt.PreciseTimer)
+        self._glide_timer.setInterval(self._FLING_TICK_MS)
+        self._glide_timer.timeout.connect(self._glide_step)
 
         # Live stroke
         self._live_points = []; self._live_pressures = []
         self._live_active = False; self._live_is_highlighter = False; self._live_is_eraser = False
-        # Chisel = highlighter OR brush; they share the ribbon geometry and
+        # Chisel = the brush (a highlighter is a thick pen now); the ribbon and
         # differ only in tilt and opacity.
         self._live_is_brush = False; self._live_is_chisel = False
         self._live_nib_angle = 0.0
@@ -402,12 +437,11 @@ class CanvasWidget(QWidget):
         # Lasso — see _paint_lasso / add_lasso_point for the perf design.
         #   _lasso_points     : authoritative point list (kept for selection hit-test)
         #   _lasso_path       : cached QPainterPath, extended incrementally
-        #   _lasso_last_screen: prior point in *screen* coords, for dirty-rect math
         self._lasso_points = []; self._lasso_active = False
         # True while the lasso is the LASSO ERASER's: drawn in the eraser's
         # red with a faint fill over what is about to go.
         self._lasso_erase = False
-        self._lasso_path = None; self._lasso_last_screen = None
+        self._lasso_path = None
 
         # Palm
         self._palm_eraser_enabled = True; self._palm_min_size = 80
@@ -470,6 +504,8 @@ class CanvasWidget(QWidget):
         # A fresh board carries none of the previous board's fit choices.
         self._bg_fit = {}
         self._current_page = 0; self._cache_dirty = True
+        self._bump_layout()
+        self.fit_list(again=True)
     def _apply_bg(self, scene):
         bg = theme_mgr.qcolor(theme_mgr.tokens.canvas_bg_color)
         scene.background_color = lbe.RGBA(bg.red(), bg.green(), bg.blue(), 255)
@@ -633,14 +669,43 @@ class CanvasWidget(QWidget):
         self._scroll_y = 0.0
         self._scroll_x = 0.0
         self._cache_dirty = True
+        self.fit_list(again=True)
         self.clamp_scroll()
         self.update()
+
+    def fit_list(self, *, again: bool = False) -> None:
+        """Zoom the list so that one whole page just fits: under its label,
+        above the toolbar, clear of the scroll handle.
+
+        It stays fitted, through a resize or another board, until somebody
+        zooms it themselves; ``again`` is a fresh start (a board opened, the
+        list switched to). A long page, a portrait PDF filling its width, is
+        fitted to the width: the whole of it at once would be a strip."""
+        if again:
+            self._list_fit = True
+        scene = self.current_scene()
+        if (not self._list_fit or self._canvas_style != "scroll_list"
+                or scene is None):
+            return
+        pw = float(scene.canvas_width or self.width())
+        ph = float(scene.canvas_height or self.height())
+        room_w = self.width() - 2.0 * self._LIST_MARGIN
+        room_h = (self.height() - self._LIST_GAP
+                  - max(self._bottom_inset, self._LIST_GAP / 2.0))
+        if pw <= 0 or ph <= 0 or room_w <= 0 or room_h <= 0:
+            return
+        page = self._current_page
+        self.set_list_scale(min(room_w / pw, room_h / ph))
+        self._list_fit = True
+        self._set_list_page(page)
+        self.scroll_page_into_view(page)
 
     @property
     def list_scale(self) -> float:
         return self._list_scale
 
     def set_list_scale(self, s: float) -> None:
+        self._list_fit = False
         s = max(self._LIST_SCALE_MIN, min(self._LIST_SCALE_MAX, float(s)))
         if abs(s - self._list_scale) > 1e-4:
             self._list_scale = s
@@ -758,6 +823,7 @@ class CanvasWidget(QWidget):
             return
         self._bottom_inset = px
         self._bump_layout()
+        self.fit_list()
         self.clamp_scroll()
         self.update()
 
@@ -823,11 +889,21 @@ class CanvasWidget(QWidget):
         i = self.page_at_viewport_center()
         if i == self._current_page or not (0 <= i < self.page_count):
             return False
+        self._set_list_page(i)
+        return True
+
+    def _set_list_page(self, i: int) -> None:
+        """Change which sheet of the list is current.
+
+        No picture is thrown away: the accent ring and the label are drawn
+        over the sheets, not into them. Unless something of the current
+        page's is being held out of its picture right now (ink under the
+        eraser, a selection being dragged) — that belongs to the page."""
         self._current_page = i
-        self._cache_dirty = True
+        if self._move_overlay_ids or self._erase_cut_ids:
+            self._cache_dirty = True
         self.page_changed.emit(self._current_page, self.page_count)
         self.update()
-        return True
 
     def page_at_screen(self, sp):
         """Index of the page under a screen point, or None for the gaps.
@@ -875,13 +951,7 @@ class CanvasWidget(QWidget):
         i = self.page_at_screen(sp)
         if i is None or i == self._current_page:
             return i is not None
-        self._current_page = i
-        # The list draws an accent border round the CURRENT sheet, so the
-        # cache has to be rebuilt — without this the highlight stayed on the
-        # page you left while your ink went to the one you touched.
-        self._cache_dirty = True
-        self.page_changed.emit(self._current_page, self.page_count)
-        self.update()
+        self._set_list_page(i)
         return True
 
     # ---- Coords ----
@@ -920,6 +990,11 @@ class CanvasWidget(QWidget):
         if 0 <= i < self._board.page_count:
             return self._board.page_mut(i)
         return None
+    def stack_at(self, i: int):
+        """Page ``i``'s undo stack, or None."""
+        return (self._command_stacks[i]
+                if 0 <= i < len(self._command_stacks) else None)
+
     def current_stack(self):
         if HAS_ENGINE and 0 <= self._current_page < len(self._command_stacks):
             return self._command_stacks[self._current_page]
@@ -934,43 +1009,109 @@ class CanvasWidget(QWidget):
     def set_input_handler(self, h): self._input_handler = h
 
     # ---- Pages ----
-    def goto_page(self, i):
+    def goto_page(self, i, *, animate: bool = False):
+        """Open page ``i``. In the list, ``animate`` scrolls there instead of
+        cutting to it — for a person pressing a button, not for code that
+        needs the view to BE there when this returns."""
         # Jumping to a page and coasting somewhere else are two answers to
         # the same question, and the glide would win because it runs last.
         self.stop_fling()
         if HAS_ENGINE and 0 <= i < self.page_count:
-            self._current_page = i; self._cache_dirty = True
             if self._canvas_style == "scroll_list":
                 # Bring the page into view instead of jumping to the top of
                 # the board: in a list the pages all exist at once, so "go to
                 # page 4" means scroll to it, not reset.
-                self.scroll_page_into_view(i)
-            else:
-                self._scroll_y = 0.0  # reset scroll when changing pages
+                self._set_list_page(i)
+                self.scroll_page_into_view(i, animate=animate)
+                return
+            self._current_page = i; self._cache_dirty = True
+            self._scroll_y = 0.0  # reset scroll when changing pages
             self.page_changed.emit(self._current_page, self.page_count); self.update()
-    def scroll_page_into_view(self, i: int) -> None:
-        """Centre page ``i`` in the viewport (clamped at the ends).
 
-        CENTRED, not top-aligned: Next/Previous exist to take you to a page,
-        and in a list "took you there" means the page is where you are
-        looking. Parked at the top edge it competes with its neighbour for
-        the middle of the screen, and the indicator — which reports the
-        centre page — could still be naming the other one.
-        """
+    def _page_scroll_target(self, i: int):
+        """The scroll that shows page ``i`` from its start.
+
+        Its label at the top of the window and the sheet under it. A sheet
+        too small for that to put it in the MIDDLE of the window is centred
+        instead: several fit at once then, and the page indicator — which
+        names the one in the middle — would name a different page from the
+        one just asked for."""
         for idx, r in self.page_layout():
             if idx == i:
-                target = r.top() + r.height() / 2.0 - self.height() / 2.0
-                self._scroll_y = max(0.0, min(target, self._max_scroll()))
-                self._cache_dirty = True
-                self.update()
-                return
+                if r.height() > self.height() / 2.0 - 1.5 * self._LIST_GAP:
+                    target = r.top() - self._LIST_GAP
+                else:
+                    target = r.top() + r.height() / 2.0 - self.height() / 2.0
+                return max(0.0, min(target, self._max_scroll()))
+        return None
+
+    def scroll_page_into_view(self, i: int, *, animate: bool = False) -> None:
+        target = self._page_scroll_target(i)
+        if target is None:
+            return
+        if animate and self.isVisible():
+            self._glide_to(target)
+            return
+        self._travel = 1 if target >= self._scroll_y else -1
+        self._scroll_y = target
+        self._sync_scrollbar()
+        self.update()
+
+    #: The glide's length in ms: short hops are quick, and no trip is long
+    #: enough to be waited for.
+    _GLIDE_MS = (220.0, 460.0)
+
+    def _glide_to(self, target: float) -> None:
+        """Scroll smoothly to ``target`` and stop there."""
+        self._glide_names_page = False
+        start = self._scroll_y
+        far = 1.5 * max(1, self.height())
+        if abs(target - start) > far:
+            # From page 3 to page 90: start just short of it. Travelling the
+            # whole way would be a blur of eighty pages nobody can see, each
+            # of which has to be drawn.
+            start = target - math.copysign(far, target - start)
+            self._scroll_y = max(0.0, min(start, self._max_scroll()))
+        dist = abs(target - self._scroll_y)
+        if dist < 1.0:
+            self._scroll_y = target
+            self._sync_scrollbar()
+            self.update()
+            return
+        self._travel = 1 if target >= self._scroll_y else -1
+        lo, hi = self._GLIDE_MS
+        ms = min(hi, lo + (hi - lo) * dist / far)
+        self._glide = (self._scroll_y, float(target), time.perf_counter(), ms)
+        self._glide_timer.start()
+        self.update()
+
+    def _glide_step(self) -> None:
+        if self._glide is None:
+            self._glide_timer.stop()
+            return
+        a, b, t0, ms = self._glide
+        t = min(1.0, (time.perf_counter() - t0) * 1000.0 / ms)
+        # Ease-out: away at once, because a button was pressed, and settling
+        # gently onto the page. From the clock, so a late frame lands where
+        # it should be by then rather than stretching the trip.
+        self._scroll_y = b if t >= 1.0 else a + (b - a) * (1.0 - (1.0 - t) ** 3)
+        # Not through scroll_by: that would name every page passed on the
+        # way as the current one, and this trip already has its page.
+        self._sync_scrollbar()
+        self.update()
+        if t >= 1.0:
+            self._glide = None
+            self._glide_timer.stop()
+            if self._glide_names_page:
+                self.sync_current_page_to_center()
 
     def next_page(self):
         if not HAS_ENGINE: return
         if self._current_page >= self.page_count - 1: self._add_page_internal()
-        self.goto_page(self._current_page + 1)
+        self.goto_page(self._current_page + 1, animate=True)
     def prev_page(self):
-        if self._current_page > 0: self.goto_page(self._current_page - 1)
+        if self._current_page > 0:
+            self.goto_page(self._current_page - 1, animate=True)
     def _add_page_internal(self):
         if not HAS_ENGINE: return
         w, h = self._screen_size()
@@ -982,8 +1123,11 @@ class CanvasWidget(QWidget):
         # it runs off the end, so a page added that way never repainted the
         # list and the new sheet simply wasn't there.
         self._cache_dirty = True
-    def add_page(self):
-        self._add_page_internal()
+    def add_page(self, count: int = 1):
+        """Append ``count`` pages. Several at once, not one by one: whoever is
+        listening measures the whole board again each time it is told."""
+        for _ in range(max(1, count)):
+            self._add_page_internal()
         # The list paints every page, so a new one has to invalidate the
         # cache or the sheet simply never appears. One-page mode never
         # needed this: the new page isn't on screen until you navigate to it.
@@ -1313,6 +1457,15 @@ class CanvasWidget(QWidget):
         if cached is not None:
             return cached
         size = None
+        ref = self._pdf_ref(src)
+        if ref is not None:
+            # In points, times ten: it is the SHAPE that is wanted, and
+            # callers that round it should not lose any of that.
+            w, h = pdf_pages.page_size(*ref)
+            size = (w * 10.0, h * 10.0)
+            if w > 0:
+                self._image_size_cache[src] = size
+            return size
         try:
             path = self._resolve_media_path(src)
             if path:
@@ -1397,29 +1550,168 @@ class CanvasWidget(QWidget):
             ox, oy = (cw - dw) / 2.0, (ch - dh) / 2.0
         return QRectF(ox, oy, dw, dh)
 
-    def _bg_image_layout(self, scene):
-        """Return (pixmap, dest_rect QRectF in scene coords) for the page's
-        background image, or (None, None).
-
-        For DRAWING. Anything that only needs the rectangle should call
-        ``_bg_dest_rect``, which does not decode anything.
-        """
-        dest = self._bg_dest_rect(scene)
-        if dest is None:
-            return None, None
-        pm = self._get_cached_pixmap(scene.bg_image)
-        if not pm or pm.isNull():
-            return None, None
-        return pm, dest
-
     def _render_bg_image(self, p, scene):
         """Draw the page background image (if any) behind everything. Read-only
         — drawing tools never touch it."""
-        pm, dest = self._bg_image_layout(scene)
-        if pm is None:
+        dest = self._bg_dest_rect(scene)
+        if dest is None:
             return
-        pw, phh = pm.width(), pm.height()
-        p.drawPixmap(dest, pm, QRectF(0, 0, pw, phh))
+        pm = self._picture(p, scene.bg_image, dest, exact=True)
+        if pm and not pm.isNull():
+            p.drawPixmap(dest, pm, QRectF(0, 0, pm.width(), pm.height()))
+        elif self._pdf_ref(scene.bg_image) is not None:
+            p.fillRect(dest, Qt.white)      # the paper, until the page is there
+
+    # ================================================================
+    # Pictures: image files, and pages of PDFs
+    # ================================================================
+
+    #: How long the one-page view waits for a PDF page it has nothing to show
+    #: for. Nearly every page is there well within it, so turning to one shows
+    #: it at once; a heavy one shows as blank paper and then appears.
+    _PDF_WAIT_MS = 150
+
+    def _picture(self, p, src, dest: QRectF, *, exact: bool = False):
+        """The pixmap to draw for ``src`` into ``dest`` with painter ``p``."""
+        ref = self._pdf_ref(src)
+        if ref is None:
+            return self._get_cached_pixmap(src)
+        t = p.deviceTransform()
+        return self._pdf_picture(src, ref,
+                                 dest.width() * math.hypot(t.m11(), t.m12()),
+                                 exact=exact)
+
+    def _pdf_ref(self, src):
+        """(absolute file, page) when ``src`` is a page of a PDF, else None."""
+        if not src:
+            return None
+        ref = pdf_pages.split_ref(src)
+        if ref is None:
+            if not src.endswith(".webp") or self._resolve_media_path(src):
+                return None
+            ref = pdf_pages.split_ref(pdf_pages.resolve_alias(
+                src, getattr(self, "_board_dir", None)))
+            if ref is None:
+                return None
+        path = self._resolve_media_path(ref[0])
+        return (path, ref[1]) if path else None
+
+    @staticmethod
+    def _pdf_width(px: float, exact: bool) -> int:
+        """The width to draw a page at. Exactly as shown for a background.
+        An object is dragged to any size at all, so those go up in steps: a
+        resize then needs a new picture now and again, not at every move."""
+        px = max(16.0, px)
+        if not exact:
+            px = 2.0 ** (math.ceil(math.log2(px) * 4.0 - 1e-6) / 4.0)
+        return int(round(px))
+
+    def _pdf_picture(self, src, ref, px: float, *, exact: bool = False):
+        """A PDF page as a pixmap ``px`` device pixels wide, or the best to be
+        had for now: another size of it, or None.
+
+        When it is not the real thing, the page being drawn is noted, and is
+        drawn again when the picture arrives (_on_pdf_ready)."""
+        w, h = pdf_pages.pixel_size(*ref, self._pdf_width(px, exact))
+        if w <= 0:
+            return None
+        cache = self._pixmap_cache
+        pm = cache.get((src, w))
+        if pm is not None:
+            return pm if not pm.isNull() else None
+        widths = self._pdf_have.get(src)
+        near = None
+        if widths:
+            widths.intersection_update(
+                [x for x in widths if (src, x) in cache])
+            # The next size up if there is one, else the largest.
+            pick = min(widths, key=lambda x: (x < w, abs(x - w)), default=None)
+            near = cache.get((src, pick)) if pick is not None else None
+        if near is not None and pick > w and isinstance(self._pdf_page, tuple):
+            return near                     # a preview: shrinking will do
+        image = self._pdf_service().picture(
+            (src, w), ref[0], ref[1], w, h,
+            0 if near is not None else self._pdf_wait_ms)
+        if image is not None:
+            return self._keep_pdf(src, w, image)
+        self._pdf_wanted.setdefault(src, set()).add(self._pdf_page)
+        return near
+
+    def _pdf_service(self):
+        s = pdf_pages.service()
+        if not self._pdf_listening:
+            self._pdf_listening = True
+            s.ready.connect(self._on_pdf_ready)
+        return s
+
+    def _keep_pdf(self, src, w: int, image):
+        pm = QPixmap.fromImage(image)
+        self._pixmap_cache[(src, w)] = pm
+        if pm.isNull():
+            return None
+        self._pdf_have.setdefault(src, set()).add(w)
+        return pm
+
+    def _on_pdf_ready(self, key, image) -> None:
+        """A page has been drawn: put it where it was missing."""
+        src, w = key if isinstance(key, tuple) and len(key) == 2 else (None, 0)
+        if src is None or not isinstance(w, int):
+            return                          # somebody else's picture
+        if (src, w) not in self._pixmap_cache:
+            self._keep_pdf(src, w, image)
+        pages = self._pdf_wanted.pop(src, None)
+        if not pages:
+            return
+        # A preview being made is noted as ("preview", page).
+        stale = sorted(i[1] for i in pages if isinstance(i, tuple))
+        for i in pages:
+            self._bands.drop(i)
+        if self._canvas_style != "scroll_list":
+            if self._current_page in pages:
+                self._cache_dirty = True
+        self.update()
+        if stale:
+            self.previews_stale.emit(stale)
+
+    def _pdf_bg_waiting(self, i: int, scene, *, urgent: bool = False) -> bool:
+        """Have page ``i``'s PDF background drawn at the size it is shown.
+        True while there is nothing at all to show for it."""
+        src = scene.bg_image
+        ref = self._pdf_ref(src)
+        dest = self._bg_dest_rect(scene)
+        if ref is None or dest is None:
+            return False
+        scale = (self._list_scale if self._canvas_style == "scroll_list"
+                 else self._view_scale)
+        w, h = pdf_pages.pixel_size(*ref, self._pdf_width(
+            dest.width() * scale * self.devicePixelRatioF(), True))
+        if w <= 0 or (src, w) in self._pixmap_cache:
+            return False
+        self._pdf_service().request((src, w), *ref, w, h, urgent=urgent)
+        if any((src, x) in self._pixmap_cache
+               for x in self._pdf_have.get(src, ())):
+            return False                    # another size will do meanwhile
+        self._pdf_wanted.setdefault(src, set()).add(i)
+        return True
+
+    def _fetch_neighbours(self) -> None:
+        """One-page mode: draw the pages either side before they are turned
+        to, so that turning to one never waits."""
+        if self._canvas_style == "scroll_list":
+            return
+        # Only as many as fit beside the page being shown. More, and they
+        # would push it out, and it would push them out, for ever.
+        dpr = self.devicePixelRatioF()
+        for n, step in ((3, 1), (4, -1)):
+            i = self._current_page + step
+            scene = self.scene_at(i) if 0 <= i < self.page_count else None
+            if scene is None or not scene.has_bg_image:
+                continue
+            dest = self._bg_dest_rect(scene)
+            if (dest is not None and dest.width() * dest.height() * 4 * n
+                    * (self._view_scale * dpr) ** 2
+                    <= self._pixmap_cache.budget_bytes):
+                self._pdf_bg_waiting(i, scene)
 
     def _compute_content_height(self, scene):
         """Scrollable content height in scene coords: the max of the canvas
@@ -1512,10 +1804,20 @@ class CanvasWidget(QWidget):
             self._fling_timer.stop()
         self._fling_vy = 0.0
         self._fling_vx = 0.0
+        # A glide to a page is a view in motion too, and is stopped by the
+        # same things for the same reasons.
+        self._glide = None
+        self._glide_timer.stop()
 
     def is_flinging(self) -> bool:
         return bool(self._fling_timer is not None
                     and self._fling_timer.isActive())
+
+    def _in_motion(self) -> bool:
+        """Is the view moving — coasting, gliding, or under a finger that
+        scrolled it a moment ago?"""
+        return (self.is_flinging() or self._glide is not None
+                or time.perf_counter() - self._scrolled_at < 0.12)
 
     def _fling_step(self) -> None:
         now = time.time()
@@ -1548,44 +1850,32 @@ class CanvasWidget(QWidget):
             self.stop_fling()
 
     # ================================================================
-    # The scroll bar on the right wall
+    # The scroll handle on the right wall
     # ================================================================
 
-    def _build_scrollbar(self) -> QScrollBar:
-        """A vertical scroll bar living as a CHILD of the canvas.
+    def _build_scrollbar(self) -> ScrollHandle:
+        """The tab that scrolls the board: see scroll_handle.py.
 
-        A child widget rather than something painted into ``paintEvent``: a
-        real QScrollBar already knows how to be dragged, paged and flicked,
-        and — the part that matters on a board — a press that lands on it
-        goes to IT rather than to the canvas, so grabbing the bar can never
-        leave a stray dot of ink behind. Hit-testing a hand-painted bar out
-        of the canvas's own press path is how that bug gets written.
-        """
-        from ui.util.touch_scroll import canvas_scrollbar_qss
-        bar = QScrollBar(Qt.Vertical, self)
-        bar.setStyleSheet(canvas_scrollbar_qss())
-        bar.setCursor(Qt.ArrowCursor)
-        # Never take focus. The canvas needs it for keyboard tools, and a bar
-        # that steals it on the way past is a tool that silently stops
-        # responding to the keyboard.
-        bar.setFocusPolicy(Qt.NoFocus)
+        A child of the canvas and not something painted into it, so that a
+        press on it is ITS press and never a dot of ink."""
+        bar = ScrollHandle(self)
         bar.valueChanged.connect(self._on_scrollbar_moved)
+        bar.tapped.connect(self.scroll_a_screen)
         bar.hide()
         return bar
 
-    def _scrollbar_width(self) -> int:
-        # Wider than a desktop scroll bar. This one is dragged with a finger
-        # on a wall-mounted board, where the usual 10 px ribbon is a miss.
-        return UiScale.px(16)
+    def scroll_a_screen(self, way: int) -> None:
+        """Glide a screenful up (-1) or down (+1), less a strip that stays in
+        view so that the place is not lost."""
+        self.stop_fling()
+        to = self._scroll_y + way * 0.85 * (self.height() - self._bottom_inset)
+        self._glide_to(max(0.0, min(to, self._max_scroll())))
+        self._glide_names_page = True
 
     def _position_scrollbar(self) -> None:
-        """Park the bar against the right wall, full height."""
         bar = getattr(self, "_vbar", None)
-        if bar is None:
-            return
-        w = self._scrollbar_width()
-        bar.setGeometry(self.width() - w, 0, w, self.height())
-        bar.raise_()
+        if bar is not None:
+            bar.place(self._bottom_inset)
 
     def _sync_scrollbar(self) -> None:
         """Make the bar agree with ``_scroll_y``, and hide it when there is
@@ -1603,25 +1893,19 @@ class CanvasWidget(QWidget):
         if bar is None:
             return
         self._sb_stale = False
-        self._position_scrollbar()
         max_s = int(round(self._max_scroll()))
         if max_s <= 0:
-            # Nothing to scroll: no bar. A full-height track with a
-            # full-height handle tells the user nothing and covers a strip of
-            # board they could otherwise draw on.
+            # Nothing to scroll: a handle that does nothing would only cover
+            # board they could otherwise write on.
             bar.hide()
             return
         self._sb_syncing = True
         try:
             bar.setRange(0, max_s)
-            # A page of scrolling is a viewport-full, and a line is a
-            # comfortable nudge — the same units the wheel path uses, so the
-            # bar and the wheel move the board by the same amount.
-            bar.setPageStep(max(1, self.height()))
-            bar.setSingleStep(max(1, UiScale.px(60)))
             bar.setValue(int(round(self._scroll_y)))
         finally:
             self._sb_syncing = False
+        self._position_scrollbar()
         if not bar.isVisible():
             bar.show()
             bar.raise_()
@@ -1655,8 +1939,9 @@ class CanvasWidget(QWidget):
         max_s = self._max_scroll()
         new_y = max(0.0, min(self._scroll_y + dy, max_s))
         if abs(new_y - self._scroll_y) > 0.01:
+            self._travel = 1 if new_y > self._scroll_y else -1
+            self._scrolled_at = time.perf_counter()
             self._scroll_y = new_y
-            self._cache_dirty = True
             # The page indicator follows the view in list style.
             self.sync_current_page_to_center()
             self._sync_scrollbar()
@@ -1677,7 +1962,6 @@ class CanvasWidget(QWidget):
         new_x = max(0.0, min(self._scroll_x + dx, max_s))
         if abs(new_x - self._scroll_x) > 0.01:
             self._scroll_x = new_x
-            self._cache_dirty = True
             self.update()
             return True
         return False
@@ -1710,7 +1994,6 @@ class CanvasWidget(QWidget):
             moved = True
         self._sync_scrollbar()
         if moved and not quiet:
-            self._cache_dirty = True
             self.update()
 
     def reset_scroll(self):
@@ -1718,93 +2001,228 @@ class CanvasWidget(QWidget):
         if self._scroll_y != 0.0 or self._scroll_x != 0.0:
             self._scroll_y = 0.0
             self._scroll_x = 0.0
-            self._cache_dirty = True
             self._sync_scrollbar()
             self.update()
 
-    def _rebuild_list_cache(self, pix, dpr) -> None:
-        """Paint every page of the board as a sheet, stacked vertically.
+    # ================================================================
+    # The page list: sheets drawn once, in bands, and copied to the screen
+    # ================================================================
 
-        Reads the SAME scenes ``current_scene`` returns — there is no second
-        page model here, just a second arrangement of the one that exists.
-        Each sheet is painted with the identical ``_render_object`` /
-        ``_render_bg_image`` calls one-page mode uses, so media, PDF and PPT
-        pages render exactly as they always have, only smaller.
-        """
+    def _sheet_px(self, r: QRectF, dpr: float) -> tuple:
+        """A sheet's (left, top, width, height) in DEVICE pixels on screen.
+
+        Whole numbers. A picture copied to a fractional position has to be
+        resampled — slow, and soft — so sheets sit on the pixel grid and the
+        scroll moves them along it."""
+        return (round((r.x() - self._scroll_x) * dpr),
+                round((r.y() - self._scroll_y) * dpr),
+                max(1, round(r.width() * dpr)),
+                max(1, round(r.height() * dpr)))
+
+    def _paint_list(self, p, clip: QRect) -> None:
+        """Draw the page list into the widget."""
         t = theme_mgr.tokens
+        dpr = self.devicePixelRatioF()
         # Belt and braces for every way the content height can change out
         # from under the offset. resizeEvent covers the common case, but it
         # is not delivered for a widget that has never been shown — so the
         # guarantee lives here, where the viewport size is whatever we are
         # actually about to paint into.
         self.clamp_scroll(quiet=True)
-        pix.fill(theme_mgr.qcolor(t.canvas_desk))
-        p = QPainter(pix)
+        if self._cache_dirty:
+            self._bands.clear()
+            self._page_index.clear()
+            self._cache_dirty = False
+        self._scene_cache = None        # the one-page picture; not used here
+        self._bands.use((round(self._list_scale, 5), dpr))
+        p.fillRect(clip, theme_mgr.qcolor(t.canvas_desk))
+        for i, r in self.page_layout():
+            sheet = QRectF(r.x() - self._scroll_x, r.y() - self._scroll_y,
+                           r.width(), r.height())
+            # Pages are stacked in order, so past the bottom means done. The
+            # gap above a sheet holds its label, hence the margin.
+            if sheet.top() - self._LIST_GAP > clip.bottom() + 1:
+                break
+            if (sheet.bottom() < clip.top() - 2
+                    or sheet.right() < clip.left() - 2
+                    or sheet.left() > clip.right() + 2):
+                continue
+            # The page number, printed in the gap ABOVE the sheet it
+            # names. The gap is dead space that the layout has to leave
+            # anyway, so the label costs no room — and putting it above
+            # rather than below means it reads as a heading for the sheet
+            # you are scrolling INTO, which is the one you are looking
+            # for when you scroll.
+            self._draw_page_label(p, i, sheet)
+            x, y, w, h = self._sheet_px(r, dpr)
+            on_px = QRectF(x / dpr, y / dpr, w / dpr, h / dpr)
+            # A hairline, so a white page still reads as a page against a
+            # light backdrop.
+            p.setPen(QPen(theme_mgr.qcolor(t.stroke_default), 1))
+            p.setBrush(Qt.NoBrush)
+            p.drawRect(on_px)
+            first = max(0, int((clip.top() * dpr - y) // BAND_PX))
+            last = min((h - 1) // BAND_PX,
+                       int(((clip.bottom() + 1) * dpr - y) // BAND_PX))
+            for k in range(first, last + 1):
+                pm = self._band(i, k, w, h, dpr)
+                at = QPointF(x / dpr, (y + k * BAND_PX) / dpr)
+                if pm is not None:
+                    p.drawPixmap(at, pm)
+                else:
+                    bh = min(BAND_PX, h - k * BAND_PX)
+                    p.fillRect(QRectF(at.x(), at.y(), w / dpr, bh / dpr),
+                               self._qc(self.scene_at(i).background_color))
+            # Mark which sheet input will land on. Without it the board
+            # gives no clue where the next stroke goes.
+            if i == self._current_page and self.page_count > 1:
+                p.setBrush(Qt.NoBrush)
+                p.setPen(QPen(theme_mgr.qcolor(t.accent), 2))
+                p.drawRect(on_px.adjusted(-1, -1, 1, 1))
+        if not self._ahead.isActive():
+            self._ahead.start(4 if self._in_motion() else 30)
+
+    def _band(self, i: int, k: int, w: int, h: int, dpr: float):
+        """Band ``k`` of page ``i``, drawn now if it is not in hand. None if
+        it has to wait: for a page of a PDF, or for a picture still being
+        decoded while the view is moving, where a plain sheet for a moment
+        beats a stall."""
+        pm = self._bands.get(i, k)
+        if pm is None:
+            scene = self.scene_at(i)
+            if ((self._in_motion() or (scene is not None and scene.has_bg_image
+                                       and self._pdf_ref(scene.bg_image)))
+                    and self._fetch_bg(i)):
+                return None
+            pm = self._render_band(i, k, w, h, dpr)
+            self._bands.put(i, k, pm)
+        return pm
+
+    def _render_band(self, i: int, k: int, w: int, h: int, dpr: float):
+        """Rasterise one band of a page, with the same calls one-page mode
+        uses, so media, PDF and PPT pages look exactly as they do there."""
+        scene = self.scene_at(i)
+        top = k * BAND_PX
+        bh = min(BAND_PX, h - top)
+        pm = QPixmap(w, bh)
+        pm.setDevicePixelRatio(dpr)
+        bg = self._qc(scene.background_color) if scene is not None \
+            else theme_mgr.qcolor(theme_mgr.tokens.canvas_bg_color)
+        bg.setAlpha(255)
+        pm.fill(bg)                     # opaque, so it is copied, not blended
+        if scene is None:
+            return pm
+        s = self._list_scale
+        # The band in page coordinates, for leaving out what cannot show.
+        y0, y1 = top / dpr / s, (top + bh) / dpr / s
+        mine = i == self._current_page
+        skip = self._move_overlay_ids if mine else None
+        erasing = self._erase_cut_ids if mine else None
+        p = QPainter(pm)
+        self._pdf_page, self._pdf_wait_ms = i, 0
         try:
             p.setRenderHint(QPainter.Antialiasing, True)
             p.setRenderHint(QPainter.SmoothPixmapTransform, True)
-            view = QRectF(0, 0, self.width(), self.height())
-            for i, r in self.page_layout():
-                sheet = QRectF(r.x() - self._scroll_x, r.y() - self._scroll_y,
-                               r.width(), r.height())
-                # Cull off-screen pages. A 40-page board would otherwise
-                # rasterise every object on every page for each frame, and
-                # the whole point of the list is that it stays usable at 40
-                # pages.
-                if sheet.bottom() < view.top() - 2 or sheet.top() > view.bottom() + 2:
+            p.translate(0.0, -top / dpr)
+            p.scale(s, s)
+            self._render_bg_image(p, scene)
+            for o0, o1, n in self._objects_of(i, scene):
+                if o1 < y0 or o0 > y1:
                     continue
-                # Sideways culling too, now that a sheet can be scrolled off
-                # the edge. Same reason as the vertical test: at a high zoom
-                # on a wide board the sheets that are off to the side still
-                # cost a full render each if nothing stops them.
-                if sheet.right() < view.left() - 2 or sheet.left() > view.right() + 2:
+                obj = scene.object_at(n)
+                if not obj or not obj.visible:
                     continue
-                scene = self.scene_at(i)
-                if scene is None:
+                if (skip and obj.id in skip) or (erasing and obj.id in erasing):
                     continue
-                # The page number, printed in the gap ABOVE the sheet it
-                # names. The gap is dead space that the layout has to leave
-                # anyway, so the label costs no room — and putting it above
-                # rather than below means it reads as a heading for the sheet
-                # you are scrolling INTO, which is the one you are looking
-                # for when you scroll.
-                self._draw_page_label(p, i, sheet)
-                bg = scene.background_color
-                # The sheet itself, plus a hairline so a white page still
-                # reads as a page against a light backdrop.
-                p.setPen(QPen(theme_mgr.qcolor(t.stroke_default), 1))
-                p.setBrush(QColor(bg.r, bg.g, bg.b, bg.a))
-                p.drawRect(sheet)
-                p.save()
-                try:
-                    p.setClipRect(sheet)
-                    p.translate(sheet.x(), sheet.y())
-                    p.scale(self._list_scale, self._list_scale)
-                    self._render_bg_image(p, scene)
-                    skip = self._move_overlay_ids if i == self._current_page else None
-                    erasing = self._erase_cut_ids if i == self._current_page else None
-                    for k in range(scene.object_count):
-                        obj = scene.object_at(k)
-                        if not obj or not obj.visible:
-                            continue
-                        if skip and obj.id in skip:
-                            continue
-                        if erasing and obj.id in erasing:
-                            continue
-                        self._render_object(p, obj)
-                finally:
-                    p.restore()
-                # Mark which sheet input will land on. Without it the board
-                # gives no clue where the next stroke goes.
-                if i == self._current_page and self.page_count > 1:
-                    p.setBrush(Qt.NoBrush)
-                    p.setPen(QPen(theme_mgr.qcolor(t.accent), 2))
-                    p.drawRect(sheet.adjusted(-1, -1, 1, 1))
+                self._render_object(p, obj)
         finally:
             p.end()
-        self._scene_cache = pix
-        self._cache_dirty = False
-        self._cache_dpr = dpr
+            self._pdf_page, self._pdf_wait_ms = None, self._PDF_WAIT_MS
+        return pm
+
+    def _objects_of(self, i: int, scene) -> list:
+        """[(top, bottom, index)] of a page's objects, in drawing order.
+
+        Asked for by every band of the page; measured once. Generous by the
+        pen's own width, because a box is of the points and ink is wider."""
+        got = self._page_index.get(i)
+        if got is None:
+            got = []
+            for n in range(scene.object_count):
+                o = scene.object_at(n)
+                if not o:
+                    continue
+                bb = o.bounding_box()
+                pad = 12.0 + 2.0 * max(float(getattr(o, "stroke_width", 0) or 0),
+                                       float(getattr(o, "height", 0) or 0))
+                got.append((bb.min_pt.y - pad, bb.max_pt.y + pad, n))
+            self._page_index[i] = got
+        return got
+
+    def _fetch_bg(self, i: int) -> bool:
+        """True while page ``i``'s background is being decoded off-thread
+        (starting that if need be); False when there is nothing to wait for."""
+        scene = self.scene_at(i)
+        if scene is None or not scene.has_bg_image:
+            return False
+        src = scene.bg_image
+        if self._pdf_ref(src) is not None:
+            return self._pdf_bg_waiting(i, scene, urgent=True)
+        if not isinstance(getattr(self, "_pixmap_cache", None), PixmapCache):
+            self._pixmap_cache = PixmapCache()
+        if src in self._pixmap_cache:
+            return False
+        if self._loader.busy(src):
+            return True
+        path = self._resolve_media_path(src)
+        if not path or path.lower().endswith(".svg"):
+            return False                # drawn, not decoded: done in place
+        self._loader.request(src, path)
+        return True
+
+    def _on_bg_loaded(self, src: str, img) -> None:
+        if src not in self._pixmap_cache:
+            # A null image too: that is the answer, and asking again on every
+            # frame would not change it.
+            self._pixmap_cache[src] = QPixmap.fromImage(img)
+        self.update()
+
+    def _render_ahead(self) -> None:
+        """Get ONE band ready that is about to be needed, then let go.
+
+        A window's height ahead of the way the view is travelling, then the
+        same behind. One per turn of the event loop, so a finger or a pen
+        never waits on more than one."""
+        if (self._canvas_style != "scroll_list" or self._cache_dirty
+                or self._live_active or self._move_overlay_ids
+                or self._eraser_mask_segments or not self.isVisible()):
+            return
+        dpr = self.devicePixelRatioF()
+        vh = float(self.height())
+        ahead = (vh, 2.0 * vh) if self._travel > 0 else (-vh, 0.0)
+        behind = (-0.5 * vh, 0.0) if self._travel > 0 else (vh, 1.5 * vh)
+        waiting = False
+        for lo, hi in (ahead, behind):
+            rects = self.page_layout()
+            if self._travel < 0 and lo < 0:
+                rects = reversed(rects)     # nearest first going up as well
+            for i, r in rects:
+                top = r.top() - self._scroll_y
+                if top > hi or top + r.height() < lo:
+                    continue
+                if self._fetch_bg(i):
+                    waiting = True
+                    continue
+                _x, y, w, h = self._sheet_px(r, dpr)
+                first = max(0, int((lo * dpr - y) // BAND_PX))
+                last = min((h - 1) // BAND_PX, int((hi * dpr - y) // BAND_PX))
+                for k in range(first, last + 1):
+                    if (i, k) not in self._bands:
+                        self._bands.put(i, k, self._render_band(i, k, w, h, dpr))
+                        self._ahead.start(4 if self._in_motion() else 0)
+                        return
+        if waiting:
+            self._ahead.start(30)
 
     def _draw_page_label(self, p, index: int, sheet: QRectF) -> None:
         """Print "Page N" in the gap above ``sheet``, aligned to its left edge.
@@ -1858,18 +2276,17 @@ class CanvasWidget(QWidget):
         dpr = self.devicePixelRatioF()
         pix = QPixmap(max(1, int(round(w * dpr))), max(1, int(round(h * dpr))))
         pix.setDevicePixelRatio(dpr)
-        if self._canvas_style == "scroll_list":
-            self._rebuild_list_cache(pix, dpr)
-            return
+        self._cache_scroll = self._px_scroll(dpr)
         if scene is None:
             pix.fill(theme_mgr.qcolor(theme_mgr.tokens.canvas_bg_color))
             self._scene_cache = pix; self._cache_dirty = False; self._cache_dpr = dpr; return
         bg = scene.background_color; pix.fill(QColor(bg.r, bg.g, bg.b, bg.a))
         p = QPainter(pix)
+        self._pdf_page = self._current_page
         try:
             p.setRenderHint(QPainter.Antialiasing, True)
             p.setRenderHint(QPainter.SmoothPixmapTransform, True)
-            p.translate(self._view_offset.x(), self._view_offset.y() - self._scroll_y)
+            p.translate(self._view_offset.x(), self._view_offset.y() - self._cache_scroll)
             p.scale(self._view_scale, self._view_scale)
             # Background image (behind all objects, clipped to the canvas).
             self._render_bg_image(p, scene)
@@ -1895,10 +2312,43 @@ class CanvasWidget(QWidget):
                     if erasing and obj.id in erasing:
                         continue
                     self._render_object(p, obj)
-        finally: p.end()
+        finally:
+            p.end()
+            self._pdf_page = None
+        self._fetch_neighbours()
         self._scene_cache = pix; self._cache_dirty = False; self._cache_dpr = dpr
 
-    def repair_cache_boxes(self, world_boxes) -> bool:
+    def _px_scroll(self, dpr: float) -> float:
+        """The scroll, on the pixel grid — see _shift_cache."""
+        return round(self._scroll_y * dpr) / dpr
+
+    def _shift_cache(self) -> None:
+        """Scroll the one-page picture by moving it and drawing the strip
+        that came into view, instead of drawing the page again.
+
+        A tall page (a portrait PDF) used to be rasterised whole for every
+        step of a scroll. Everything but the new strip is already in hand;
+        it only has to move, by a whole number of pixels so it stays sharp.
+        """
+        dpr = self._cache_dpr
+        want = self._px_scroll(dpr)
+        d = round((want - self._cache_scroll) * dpr)
+        if d == 0:
+            return
+        pix = self._scene_cache
+        W, H = pix.width(), pix.height()
+        if abs(d) >= H or self.current_scene() is None:
+            self._cache_dirty = True
+            return
+        pix.scroll(0, -d, 0, 0, W, H)
+        self._cache_scroll = want
+        y0, y1 = ((H - d) / dpr, H / dpr) if d > 0 else (0.0, -d / dpr)
+        a = self.screen_to_scene(QPointF(0.0, y0 - 1.0))
+        b = self.screen_to_scene(QPointF(float(self.width()), y1 + 1.0))
+        if not self.repair_cache_boxes([(a.x(), a.y(), b.x(), b.y())], pad=60.0):
+            self._cache_dirty = True
+
+    def repair_cache_boxes(self, world_boxes, *, pad: float = 0.0) -> bool:
         """Redraw just these world-space boxes into the existing scene cache.
 
         Returns False when the cache can't be patched and the caller should
@@ -1910,6 +2360,9 @@ class CanvasWidget(QWidget):
         on screen — visible as smears while erasing. Falling back to the full
         rebuild the contract already provides for is correct and costs a
         frame; getting it wrong costs the drawing.
+
+        ``pad`` widens the test for which objects touch a box, for callers
+        whose boxes are not already drawn round ink with room to spare.
 
         This exists because of what happens the moment the eraser reaches a
         stroke it hasn't touched yet. That stroke has to come OUT of the
@@ -1959,6 +2412,7 @@ class CanvasWidget(QWidget):
             return True
 
         p = QPainter(self._scene_cache)
+        self._pdf_page = self._current_page
         try:
             p.setClipRegion(clip)
             p.setRenderHint(QPainter.Antialiasing, True)
@@ -1968,7 +2422,7 @@ class CanvasWidget(QWidget):
             # From here on, identical to _rebuild_cache — same transform, same
             # exclusions — so a patched cache is indistinguishable from a
             # rebuilt one.
-            p.translate(self._view_offset.x(), self._view_offset.y() - self._scroll_y)
+            p.translate(self._view_offset.x(), self._view_offset.y() - self._cache_scroll)
             p.scale(self._view_scale, self._view_scale)
             self._render_bg_image(p, scene)
             skip = self._move_overlay_ids
@@ -1981,15 +2435,15 @@ class CanvasWidget(QWidget):
                     continue
                 if erasing and obj.id in erasing:
                     continue
-                bb = obj.bounding_box()
-                ox0, oy0 = bb.min_pt.x, bb.min_pt.y
-                ox1, oy1 = bb.max_pt.x, bb.max_pt.y
+                ox0, oy0, ox1, oy1 = eg.ink_box(obj, self._eg_transform_scale)
+                ox0 -= pad; oy0 -= pad; ox1 += pad; oy1 += pad
                 for (x0, y0, x1, y1) in boxes:
                     if not (ox1 < x0 or ox0 > x1 or oy1 < y0 or oy0 > y1):
                         self._render_object(p, obj)
                         break
         finally:
             p.end()
+            self._pdf_page = None
         return True
 
     # ---- Render ----
@@ -2169,9 +2623,8 @@ class CanvasWidget(QWidget):
                 obj = scene.object_at(i)
                 if obj is None or obj.type_name not in eg.ERASABLE_TYPES:
                     continue
-                bb = obj.bounding_box()
-                snap.append((obj.id, bb.min_pt.x, bb.min_pt.y,
-                             bb.max_pt.x, bb.max_pt.y, i))
+                snap.append((obj.id,
+                             *eg.ink_box(obj, self._eg_transform_scale), i))
             self._erase_bbox_snapshot = snap
             self._erase_bbox_grid = self._build_erase_bbox_grid(snap)
         new = set(ids)
@@ -2521,9 +2974,7 @@ class CanvasWidget(QWidget):
             # engine for it again is a binding call this runs once per object
             # per frame.
             base = region.composite() if region is not None else None
-            bb = obj.bounding_box()
-            st = [0, region, base,
-                  (bb.min_pt.x, bb.min_pt.y, bb.max_pt.x, bb.max_pt.y)]
+            st = [0, region, base, eg.ink_box(obj, self._eg_transform_scale)]
             self._erase_state[key] = st
         applied, region = st[0], st[1]
         if region is None or applied >= n or region.is_empty():
@@ -2612,7 +3063,7 @@ class CanvasWidget(QWidget):
             return None, None, False
         if not region.hit:
             return st[2], None, False
-        return st[2], region.composite().simplified(), True
+        return st[2], region.merged(), True
 
     def _eraser_reaches(self, obj) -> bool:
         """Has the eraser actually taken ink off ``obj`` this drag?
@@ -2927,14 +3378,9 @@ class CanvasWidget(QWidget):
         return path
 
     def _r_highlighter(self, p, o):
-        # ROOT-CAUSE FIX: render as a THICK ROUND-CAPPED LINE, not a vertical
-        # band polygon. The old band offset each point by ±hh in Y only, so it
-        # behaved like a chisel tip — wide for horizontal strokes but collapsing
-        # to near-zero width on vertical/fast-diagonal strokes (those were the
-        # "holes/gaps"). A stroked polyline has uniform width in EVERY direction,
-        # no self-intersection holes, and a smooth continuous look. The outer
-        # _render_object() already applied p.setOpacity(obj.opacity); we re-set
-        # the same value defensively (no-op) so direct callers are safe too.
+        """A chisel stroke: a brush stroke, or a highlighter stroke from a
+        board saved when highlighters had a chisel nib too. One drawn now is
+        an ordinary see-through pen stroke, and never comes here."""
         sc = o.stroke_color
         color = QColor(sc.r, sc.g, sc.b, 255)
         pts = o.points(); h = float(o.height)
@@ -2971,6 +3417,23 @@ class CanvasWidget(QWidget):
         p.drawPath(path)
         p.setOpacity(prev_op)
 
+
+    def ink_touched(self, o, x: float, y: float, r: float) -> bool:
+        """Does a disc reach the ink of a chisel stroke? By the ribbon that is
+        drawn: the engine takes the nib to be as wide whichever way it goes."""
+        x0, y0, x1, y1 = eg.ink_box(o, self._eg_transform_scale)
+        if x + r < x0 or x - r > x1 or y + r < y0 or y - r > y1:
+            return False
+        from ui.canvas.brush_ink import nib_angle_for
+        t = o.transform
+        ribbon = self._chisel_path(
+            [(t.a() * q[0] + t.b() * q[1] + t.tx(),
+              t.c() * q[0] + t.d() * q[1] + t.ty()) for q in o.points()],
+            float(o.height) * self._eg_transform_scale(t),
+            angle_deg=nib_angle_for(o))
+        disc = QPainterPath()
+        disc.addEllipse(QPointF(x, y), r, r)
+        return ribbon.contains(QPointF(x, y)) or ribbon.intersects(disc)
 
     def _r_line(self, p, o):
         p.setPen(QPen(self._qc(o.stroke_color), o.stroke_width, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
@@ -3077,6 +3540,8 @@ class CanvasWidget(QWidget):
         except Exception:
             pass
         self._image_size_cache.clear()
+        self._pdf_have.clear()
+        self._pdf_wanted.clear()
 
     def _get_cached_pixmap(self, src):
         """Load + cache a QPixmap for an image/SVG src (keyed by path).
@@ -3143,9 +3608,11 @@ class CanvasWidget(QWidget):
 
     def _r_image(self, p, o):
         rect = QRectF(o.origin.x, o.origin.y, o.size.x, o.size.y)
-        pm = self._get_cached_pixmap(o.src)
+        pm = self._picture(p, o.src, rect)
         if pm and not pm.isNull():
             p.drawPixmap(rect, pm, QRectF(0, 0, pm.width(), pm.height()))
+        elif self._pdf_ref(o.src) is not None:
+            p.fillRect(rect, Qt.white)      # the paper, until the page is there
         else:
             # Placeholder frame when the image can't be loaded yet.
             p.setPen(QPen(QColor(150, 150, 150), 1, Qt.DashLine))
@@ -3156,7 +3623,7 @@ class CanvasWidget(QWidget):
         rect = QRectF(o.origin.x, o.origin.y, o.size.x, o.size.y)
         # o.src is kept pointed at the CURRENT slide's image. Render it like an
         # image, scaled to fit the object rect (preserve aspect, centered).
-        pm = self._get_cached_pixmap(o.src)
+        pm = self._picture(p, o.src, rect)
         if pm and not pm.isNull():
             pw, ph = pm.width(), pm.height()
             scale = min(rect.width() / pw, rect.height() / ph) if pw and ph else 1.0
@@ -3169,21 +3636,10 @@ class CanvasWidget(QWidget):
             p.setPen(QPen(QColor(120, 160, 220), 2))
             p.setBrush(QBrush(QColor(30, 40, 60, 120)))
             p.drawRect(rect)
-        # Small slide-counter badge in the corner (also shows build step).
+        # Small slide-counter badge in the corner.
         try:
-            ac = 0
-            try:
-                ac = int(getattr(o, "anim_count_for_current", 0))
-            except Exception:
-                ac = 0
-            step = max(0, int(getattr(o, "anim_step", 0)))
-            base = "Slide {}/{}".format(o.current_slide + 1, max(1, o.slide_count))
-            if ac > 0:
-                label = "{}  •  {}/{}".format(base, step + 1, ac + 1)
-                badge_w, badge_h = 132, 22
-            else:
-                label = base
-                badge_w, badge_h = 84, 22
+            label = "Slide {}/{}".format(o.current_slide + 1, max(1, o.slide_count))
+            badge_w, badge_h = 84, 22
             f = QFont("Segoe UI", 11)
             p.setFont(f)
             bx = rect.x() + 6
@@ -3209,11 +3665,16 @@ class CanvasWidget(QWidget):
         # The DPR check is a float compare per frame — negligible, and it
         # catches the monitor-swap case without depending on which Qt version
         # delivers DevicePixelRatioChange / ScreenChangeInternal.
-        if (self._cache_dirty
-                or self._scene_cache is None
-                or self._cache_dpr != self.devicePixelRatioF()
-                or self._scene_cache.size() / self._cache_dpr != self.size()):
-            self._rebuild_cache()
+        listed = self._canvas_style == "scroll_list"
+        if not listed:
+            stale = (self._cache_dirty
+                     or self._scene_cache is None
+                     or self._cache_dpr != self.devicePixelRatioF()
+                     or self._scene_cache.size() / self._cache_dpr != self.size())
+            if not stale:
+                self._shift_cache()
+            if stale or self._cache_dirty:
+                self._rebuild_cache()
         # Only when a layout change flagged it. _max_scroll walks every object
         # on the page in one-page style, so this must never become per-frame
         # work — the flag is what keeps it to once per page add, delete,
@@ -3224,7 +3685,8 @@ class CanvasWidget(QWidget):
         try:
             p.setRenderHint(QPainter.SmoothPixmapTransform, True)
             p.setRenderHint(QPainter.Antialiasing, True)
-            if self._scene_cache: p.drawPixmap(0, 0, self._scene_cache)
+            if listed: self._paint_list(p, event.rect())
+            elif self._scene_cache: p.drawPixmap(0, 0, self._scene_cache)
             else: p.fillRect(self.rect(), theme_mgr.qcolor(theme_mgr.tokens.canvas_bg_color))
 
             # Move overlay — render the floating ids translated by (dx, dy).
@@ -3472,52 +3934,47 @@ class CanvasWidget(QWidget):
                    Qt.AlignCenter, "🔄")
         p.restore()
 
+    #: The line drawn round things to select or erase, in screen px.
+    _LOOP_PX = 5.0
+
+    def _loop_pen(self, color: QColor) -> QPen:
+        """The one pen for every "round this" line: solid colour, thick
+        enough to follow from the back of the class, clean round dashes. The
+        same on screen at every zoom."""
+        pen = QPen(color, UiScale.px(self._LOOP_PX) / self.effective_scale(),
+                   Qt.CustomDashLine, Qt.RoundCap, Qt.RoundJoin)
+        # In units of the pen's width; the round caps add one of them.
+        pen.setDashPattern([2.0, 2.2])
+        return pen
+
     def _paint_rectsel(self, p):
         if not self._rectsel_start or not self._rectsel_end: return
-        nv = self.apply_scene_transform(p)
+        owed = self.apply_scene_transform(p)
         s,e = self._rectsel_start, self._rectsel_end
-        pen = QPen(QColor(100,180,255,200), 1.5/ self.effective_scale(), Qt.DashLine)
-        pen.setDashPattern([5,3]); p.setPen(pen)
-        p.setBrush(QBrush(QColor(100,180,255,25)))
+        p.setPen(self._loop_pen(QColor(*self.SELECT_COLOR)))
+        p.setBrush(Qt.NoBrush)
         p.drawRect(QRectF(min(s.x(),e.x()), min(s.y(),e.y()), abs(e.x()-s.x()), abs(e.y()-s.y())))
-        if nv or self._scroll_y: p.restore()
+        if owed: p.restore()
+
+    #: Selecting is blue, erasing is red. Opaque: over ink, a see-through
+    #: line takes on what is under it and stops being one line.
+    SELECT_COLOR = (74, 168, 255)
+    ERASE_COLOR = (255, 72, 78)
 
     def _paint_lasso(self, p):
-        nv = xf = self.apply_scene_transform(p)
-        if self._lasso_erase:
-            # The lasso ERASER: red, with a faint fill over what will go —
-            # the area matters here, not just the outline.
-            if len(self._lasso_points) > 2:
-                p.setPen(Qt.NoPen)
-                p.setBrush(QBrush(QColor(255, 90, 95, 34)))
-                p.drawPolygon(QPolygonF(self._lasso_points))
-            pen = QPen(QColor(255, 90, 95, 230), 2.4 / self.effective_scale(),
-                       Qt.DashLine)
-            pen.setDashPattern([5, 4]); pen.setCapStyle(Qt.RoundCap); pen.setJoinStyle(Qt.RoundJoin)
-            p.setPen(pen); p.setBrush(Qt.NoBrush)
-            if self._lasso_path is not None:
-                p.drawPath(self._lasso_path)
-            if len(self._lasso_points) > 2:
-                p.setPen(QPen(QColor(255, 90, 95, 120), 1.2 / self.effective_scale(), Qt.DotLine))
-                p.drawLine(self._lasso_points[-1], self._lasso_points[0])
-            if xf: p.restore()
+        """The loop being drawn: a line, and nothing inside it."""
+        if self._lasso_path is None:
             return
-        # Outline-only lasso — no fill, like a real graphics-editor lasso tool
-        pen = QPen(QColor(100,180,255,220), 2.0/ self.effective_scale(), Qt.DashLine)
-        pen.setDashPattern([5, 4]); pen.setCapStyle(Qt.RoundCap); pen.setJoinStyle(Qt.RoundJoin)
-        p.setPen(pen); p.setBrush(Qt.NoBrush)
-        # PERF: draw the CACHED path. It's grown incrementally in add_lasso_point
-        # via path.lineTo(new_pt) — so this paint is O(1) in N (just a path
-        # stroke). Rebuilding it here was O(N) per paint, which is why long
-        # strokes used to grind to a halt.
-        if self._lasso_path is not None:
-            p.drawPath(self._lasso_path)
-        # Optional faint closing line (dotted, very subtle)
-        if len(self._lasso_points) > 2:
-            close_pen = QPen(QColor(100,180,255,100), 1.0/ self.effective_scale(), Qt.DotLine)
-            p.setPen(close_pen)
-            p.drawLine(self._lasso_points[-1], self._lasso_points[0])
-        if xf: p.restore()
+        owed = self.apply_scene_transform(p)
+        p.setPen(self._loop_pen(QColor(*(
+            self.ERASE_COLOR if self._lasso_erase else self.SELECT_COLOR))))
+        p.setBrush(Qt.NoBrush)
+        # The settled curve plus a straight tip out to the finger. The curve
+        # only ever grows at its end, so dashes already drawn never shift.
+        path = QPainterPath(self._lasso_path)
+        path.lineTo(self._lasso_points[-1])
+        p.drawPath(path)
+        if owed: p.restore()
 
     def _paint_shape_preview(self, p):
         nv = xf = self.apply_scene_transform(p)
@@ -3646,7 +4103,7 @@ class CanvasWidget(QWidget):
         self._live_points.clear(); self._live_pressures.clear()
         self._live_active = True; self._live_is_highlighter = is_highlighter; self._live_is_eraser = is_eraser
         self._live_is_brush = is_brush
-        self._live_is_chisel = is_highlighter or is_brush
+        self._live_is_chisel = is_brush
         self._live_nib_angle = BRUSH_NIB_ANGLE_DEG if is_brush else 0.0
         # Fresh transparent cache layer the size of the viewport (DPR-aware).
         dpr = self.devicePixelRatioF()
@@ -4148,7 +4605,6 @@ class CanvasWidget(QWidget):
         self._lasso_active = True
         self._lasso_erase = bool(erase)
         self._lasso_path = None
-        self._lasso_last_screen = None
 
     def add_lasso_point(self, pt):
         """Append a point to the in-progress lasso.
@@ -4156,49 +4612,47 @@ class CanvasWidget(QWidget):
         PERF: three things are deliberately optimised here vs the naive
         ``points.append(pt); self.update()`` version:
 
-          1. **Point thinning** — a stylus reports ~200 Hz; consecutive
-             samples are often sub-pixel. We drop points closer than ~0.7
-             scene-px to the previous one. The lasso still feels smooth
-             (the eye can't see <1 px wiggle on a 4K screen) and the
-             post-stroke point-in-polygon test stays cheap.
+          1. **Point thinning** — a stylus reports ~200 Hz, in whole pixels;
+             points a pixel or two apart are a staircase, not a curve. Points
+             closer than ~3 screen px to the last one are dropped. The
+             post-stroke point-in-polygon test stays cheap too.
 
           2. **Incremental path** — extend the cached ``_lasso_path`` with
-             one ``lineTo`` instead of rebuilding the whole path from N
-             points every paint. Paint becomes O(1) in stroke length.
+             one curve instead of rebuilding the whole path from N points
+             every paint. Curved through the MIDPOINTS of the samples, with
+             the samples as the control points: corners between them, which
+             broke up the dashes, disappear.
 
           3. **Dirty-rect repaint** — ``self.update()`` with NO rect repainted
              the ENTIRE canvas every move event (millions of pixels on a 4K
              screen). We now ask Qt to repaint only the rectangle covering
-             the new segment plus pen-width padding.
+             the part that can have changed, plus the pen's width.
         """
         sp = QPointF(pt)
-        if self._lasso_points:
-            prev = self._lasso_points[-1]
-            dx = sp.x() - prev.x(); dy = sp.y() - prev.y()
-            if dx*dx + dy*dy < 0.5:        # ~0.7 px — sub-pixel jitter
+        pts = self._lasso_points
+        if pts:
+            dx = sp.x() - pts[-1].x(); dy = sp.y() - pts[-1].y()
+            least = 3.0 / max(1e-6, self.effective_scale())
+            if dx*dx + dy*dy < least * least:
                 return
-        self._lasso_points.append(sp)
-        # Extend the cached path with one segment (O(1)).
-        if self._lasso_path is None:
-            self._lasso_path = QPainterPath()
-            self._lasso_path.moveTo(sp)
+        pts.append(sp)
+        if len(pts) == 1:
+            self._lasso_path = QPainterPath(sp)
+            self.update()
+            return
+        prev = pts[-2]
+        mid = QPointF((prev.x() + sp.x()) / 2.0, (prev.y() + sp.y()) / 2.0)
+        if len(pts) == 2:
+            self._lasso_path.lineTo(mid)
         else:
-            self._lasso_path.lineTo(sp)
-        # Repaint ONLY the screen-space rect spanning the new segment.
-        try:
-            new_screen = self.scene_to_screen(sp)
-            if self._lasso_last_screen is not None:
-                x0, x1 = self._lasso_last_screen.x(), new_screen.x()
-                y0, y1 = self._lasso_last_screen.y(), new_screen.y()
-                pad = 6                     # pen width + a touch
-                left   = int(min(x0, x1) - pad);  top    = int(min(y0, y1) - pad)
-                right  = int(max(x0, x1) + pad);  bottom = int(max(y0, y1) + pad)
-                self.update(left, top, right - left, bottom - top)
-            else:
-                self.update()                # first point — full repaint once
-            self._lasso_last_screen = new_screen
-        except Exception:
-            self.update()                    # safety: degrade to full update
+            self._lasso_path.quadTo(prev, mid)
+        # What changed: the old tip and the new curve and tip, all of which
+        # lie among the last three samples.
+        near = [self.scene_to_screen(q) for q in pts[-3:]]
+        pad = UiScale.px(self._LOOP_PX) + 3
+        x0 = min(q.x() for q in near) - pad; x1 = max(q.x() for q in near) + pad
+        y0 = min(q.y() for q in near) - pad; y1 = max(q.y() for q in near) + pad
+        self.update(QRectF(x0, y0, x1 - x0, y1 - y0).toAlignedRect())
 
     def end_lasso(self):
         pts = list(self._lasso_points)
@@ -4206,7 +4660,6 @@ class CanvasWidget(QWidget):
         self._lasso_erase = False
         self._lasso_points.clear()
         self._lasso_path = None
-        self._lasso_last_screen = None
         self.update()
         return pts
 
@@ -4381,6 +4834,7 @@ class CanvasWidget(QWidget):
         """
         super().resizeEvent(e)
         self._bump_layout()
+        self.fit_list()
         # Before clamp_scroll, which syncs the bar: the bar has to be the
         # right SIZE for the new viewport before it is told what range to
         # show, or it spends a frame stretched to the old height.

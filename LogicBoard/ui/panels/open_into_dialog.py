@@ -12,6 +12,9 @@ headed for a board, and the only real question is which one:
     │ ┌──────────────────────────────────────────────┐ │
     │ │ ＋  New board                                │ │  ← selected first
     │ │     Every page becomes a page you can write on│ │
+    │ ├──────────────────────────────────────────────┤ │
+    │ │ [logo] The board that's open                 │ │
+    │ │        Unsaved board · 3 pages               │ │
     │ └──────────────────────────────────────────────┘ │
     │ OR ADD IT TO A SAVED BOARD                       │
     │ [ Search boards                              ]   │
@@ -20,12 +23,18 @@ headed for a board, and the only real question is which one:
     │ │        2 days ago · 3.1 MB                   │ │
     │ │ [logo] Chemistry revision                    │ │
     │ └──────────────────────────────────────────────┘ │
+    │ LAYOUT  [ Fit ][ Fill ][ Stretch ]               │
     │                     [ Cancel ] [ Open in new board ]
     └──────────────────────────────────────────────────┘
 
 A new board is the default because it is the choice that cannot go wrong:
-nothing existing is touched. Picking a saved board ADDS the pages after its
-last page — never over the page the teacher happened to be on.
+nothing existing is touched. Picking an existing board — the one that is
+open, saved or not, or one from the list — ADDS the pages after its last
+page, never over the page the teacher happened to be on.
+
+Layout is how each page sits on the board, the same three choices as the
+Media Manager's. It starts on the one that suits the file: a landscape
+document whole, a portrait one across the full width.
 
 The primary button names the outcome ("Open in new board", "Add to Physics
 11-A") rather than saying "OK": on a board in front of a class, the button
@@ -56,12 +65,22 @@ from ui.util.animations import fade_in
 from ui.util.audio import click_sound
 from ui.util.scaling import UiScale
 
-__all__ = ["OpenIntoDialog", "NEW_BOARD", "document_kind"]
+__all__ = ["OpenIntoDialog", "NEW_BOARD", "OPEN_BOARD", "document_kind"]
 
 log = logging.getLogger(__name__)
 
 #: The answer for "a new board". A saved board is answered with its Path.
 NEW_BOARD = "new"
+#: And for the board that is open now — which may never have been saved, so
+#: it has no path to be answered with.
+OPEN_BOARD = "open"
+
+#: (mode, name, what it does). The modes are CanvasWidget.BG_FIT_MODES.
+LAYOUTS = (
+    ("fit", "Fit", "The whole page is visible, centred on the board."),
+    ("auto", "Fill", "Fills the board's width. A tall page runs on down it."),
+    ("stretch", "Stretch", "Fills the board exactly, even if it distorts."),
+)
 
 _ROW_H = 60
 _LIST_ROWS = 4          # visible before the list scrolls
@@ -77,12 +96,38 @@ def _page_count(path: Path) -> Optional[int]:
     """Pages or slides, read from the file's own index — cheap, and None
     rather than a guess when it cannot be read."""
     try:
-        from ui.util.media_cache import count_pdf_pages, count_ppt_slides
+        from ui.util.pdf_pages import count_pdf_pages
+        from ui.util.ppt_renderer import count_ppt_slides
         n = (count_pdf_pages(path) if path.suffix.lower() == ".pdf"
              else count_ppt_slides(path))
         return int(n) if n else None
     except Exception:
         return None
+
+
+def default_layout(path: Path) -> str:
+    """The layout that suits this file's shape, as the Media Manager would
+    choose it (MediaLibrary.default_layout) — but from the file itself,
+    before anything has been imported."""
+    path = Path(path)
+    try:
+        if path.suffix.lower() == ".pdf":
+            from ui.util.pdf_pages import page_size
+            w, h = page_size(path, 0)
+        else:
+            # A .pptx is a zip, and says its slide size in one small file.
+            # The old binary .ppt does not, and is landscape in practice.
+            import re
+            import zipfile
+            with zipfile.ZipFile(path) as z:
+                xml = z.read("ppt/presentation.xml").decode("utf-8", "ignore")
+            tag = re.search(r"<p:sldSz\b[^>]*>", xml).group(0)
+            w, h = (int(re.search(rf'\b{k}="(\d+)"', tag).group(1))
+                    for k in ("cx", "cy"))
+        return "auto" if h > w else "fit"
+    except Exception:
+        log.debug("could not read the page shape of %s", path, exc_info=True)
+        return "fit"
 
 
 def _type_icon(path: Path, side: int) -> QPixmap:
@@ -190,11 +235,15 @@ class _Row(QFrame):
 
 class OpenIntoDialog(QDialog):
     """Ask where an opened PDF / deck should go. ``choice()`` afterwards is
-    ``NEW_BOARD``, a saved board's ``Path``, or None for Cancel."""
+    ``NEW_BOARD``, ``OPEN_BOARD``, a saved board's ``Path``, or None for
+    Cancel; ``layout_mode()`` is how its pages should sit."""
 
     def __init__(self, file_path: Path, parent=None, *,
                  current_board: Optional[Path] = None,
+                 open_pages: int = 0,
                  boards: Optional[list[Path]] = None):
+        """``open_pages`` — how many pages the open board has; 0 when there
+        is none to offer."""
         super().__init__(parent, Qt.WindowType.FramelessWindowHint
                          | Qt.WindowType.Dialog
                          | Qt.WindowType.WindowStaysOnTopHint)
@@ -202,6 +251,7 @@ class OpenIntoDialog(QDialog):
         prepare_aero_widget(self)
         self._file = Path(file_path)
         self._current = Path(current_board) if current_board else None
+        self._layout = default_layout(self._file)
         self._boards = [b for b in (saved_boards() if boards is None else boards)
                         if b.is_file()]          # .lb files, not legacy folders
         self._selected = NEW_BOARD
@@ -244,6 +294,19 @@ class OpenIntoDialog(QDialog):
             self._plus_icon(sc(_ICON)), self._pick, self._go, big=True)
         self._rows.append(self._new_row)
         root.addWidget(self._new_row)
+        if open_pages > 0:
+            name = self._current.stem if self._current else "Unsaved board"
+            pages = f"{open_pages} page{'s' if open_pages != 1 else ''}"
+            row = _Row(OPEN_BOARD, "The board that's open",
+                       f"{name}  ·  {pages}",
+                       _lb_card_pixmap(sc(_ICON)) or QPixmap(),
+                       self._pick, self._go, big=True)
+            self._rows.append(row)
+            root.addWidget(row)
+            # It has its own row; a second one in the list is a trap.
+            if self._current is not None:
+                self._boards = [b for b in self._boards
+                                if not _same(b, self._current)]
 
         if self._boards:
             cap = QLabel("OR ADD IT TO A SAVED BOARD")
@@ -256,6 +319,8 @@ class OpenIntoDialog(QDialog):
                 root.addWidget(self._build_search())
             root.addWidget(self._build_list())
 
+        root.addSpacing(sc(4))
+        root.addLayout(self._build_layouts())
         root.addSpacing(sc(4))
         root.addLayout(self._build_footer())
         self._refresh()
@@ -349,6 +414,65 @@ class OpenIntoDialog(QDialog):
         self._list_scroll = scroll
         return scroll
 
+    def _build_layouts(self) -> QVBoxLayout:
+        """The Layout row: three buttons, and what the chosen one does."""
+        t = theme_mgr.tokens
+        sc = UiScale.px
+        col = QVBoxLayout()
+        col.setSpacing(sc(6))
+        cap = QLabel("LAYOUT")
+        cap.setStyleSheet(
+            f"font-size: {sc(11)}px; font-weight: 700; letter-spacing: 0.6px;"
+            f"color: {t.text_secondary};")
+        col.addWidget(cap)
+        row = QHBoxLayout()
+        row.setSpacing(sc(8))
+        self._layout_btns: dict[str, QPushButton] = {}
+        for mode, name, _what in LAYOUTS:
+            b = QPushButton(name)
+            b.setCheckable(True)
+            b.setAutoDefault(False)
+            b.setCursor(Qt.PointingHandCursor)
+            b.setFixedHeight(sc(42))
+            b.setStyleSheet(f"""
+                QPushButton {{
+                    background: {t.bg_card}; color: {t.text_primary};
+                    border: 1px solid {t.border_subtle};
+                    border-radius: {sc(10)}px;
+                    font-size: {sc(13)}px; font-weight: 600;
+                }}
+                QPushButton:hover {{ background: {t.fill_hover}; }}
+                QPushButton:checked {{
+                    background: {t.accent_muted};
+                    border: 1px solid {t.accent};
+                }}
+            """)
+            b.clicked.connect(lambda _c=False, m=mode: self._pick_layout(m))
+            self._layout_btns[mode] = b
+            row.addWidget(b, 1)
+        col.addLayout(row)
+        self._layout_note = QLabel()
+        self._layout_note.setStyleSheet(
+            f"font-size: {sc(12)}px; color: {t.text_secondary};")
+        col.addWidget(self._layout_note)
+        self._show_layout()
+        return col
+
+    def _pick_layout(self, mode: str) -> None:
+        click_sound.play_click()
+        self._layout = mode
+        self._show_layout()
+
+    def _show_layout(self) -> None:
+        for mode, _name, what in LAYOUTS:
+            self._layout_btns[mode].setChecked(mode == self._layout)
+            if mode == self._layout:
+                self._layout_note.setText(what)
+
+    def layout_mode(self) -> str:
+        """``fit`` / ``auto`` / ``stretch``."""
+        return self._layout
+
     def _build_footer(self) -> QHBoxLayout:
         sc = UiScale.px
         row = QHBoxLayout()
@@ -411,7 +535,7 @@ class OpenIntoDialog(QDialog):
     def _filter(self, text: str) -> None:
         needle = (text or "").strip().lower()
         for r in self._rows:
-            if r.key == NEW_BOARD:
+            if r.key in (NEW_BOARD, OPEN_BOARD):
                 continue
             r.setVisible(not needle or needle in Path(r.key).stem.lower())
 
@@ -420,6 +544,8 @@ class OpenIntoDialog(QDialog):
             r.set_selected(_same_key(r.key, self._selected))
         if self._selected == NEW_BOARD:
             self._go_btn.setText("Open in new board")
+        elif self._selected == OPEN_BOARD:
+            self._go_btn.setText("Add to this board")
         else:
             name = Path(self._selected).stem
             if len(name) > 22:
@@ -427,15 +553,18 @@ class OpenIntoDialog(QDialog):
             self._go_btn.setText(f"Add to {name}")
 
     def choice(self):
-        """``NEW_BOARD``, a board ``Path``, or None (cancelled)."""
+        """``NEW_BOARD``, ``OPEN_BOARD``, a board ``Path``, or None
+        (cancelled)."""
         return self._choice
 
     @classmethod
     def ask(cls, file_path: Path, parent=None, *,
-            current_board: Optional[Path] = None):
-        dlg = cls(file_path, parent, current_board=current_board)
+            current_board: Optional[Path] = None, open_pages: int = 0):
+        """(where it should go, the layout). Where is None for Cancel."""
+        dlg = cls(file_path, parent, current_board=current_board,
+                  open_pages=open_pages)
         dlg.exec()
-        return dlg.choice()
+        return dlg.choice(), dlg.layout_mode()
 
     # ── window plumbing (same as AeroAlert) ─────────────────────────────
     def keyPressEvent(self, e):                          # noqa: N802

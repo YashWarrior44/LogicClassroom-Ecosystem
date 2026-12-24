@@ -1,34 +1,26 @@
 """
-media_library.py — Board-scoped media library (v3 — pywin32 / WEBP edition).
-
-New storage layout (originals separate from regenerable cache):
+media_library.py — a board's media.
 
     <board>/
       imports/                          ← originals, with their REAL names
           lecture.pptx                  ← never modified
-          handout.pdf
+          handout.pdf                   ← its pages are drawn straight from it
           diagram.png
       temps/
-          media/                        ← regenerable WEBP cache
-              lecture/                  ← one folder per imported file
+          media/
+              lecture/                  ← one folder per presentation
+                  slides.pdf            ← its slides, as PowerPoint saved them
                   cache_manifest.json
-                  slide_001_anim_000.webp
-                  slide_001_anim_001.webp
-                  slide_002_anim_000.webp
-                  thumb_001.webp        ← small Media-Manager thumbnails
-                  thumb_002.webp
-              handout/
-                  cache_manifest.json
-                  page_001.webp
-                  thumb_001.webp
-          nav_pages/                    ← page-navigator thumbnails (WEBP)
-              page_0001.webp
+          nav_pages/                    ← page-navigator thumbnails
+
+How a page of a PDF is named and drawn is in pdf_pages.py. Boards from before
+that have a WEBP per page or slide in temps/media instead, and still work.
 
 Why originals live in ``imports/`` (not ``media/originals/``)
 ────────────────────────────────────────────────────────────
 * Human-readable filenames — `lecture.pptx` not `f7a3.pptx`.
-* The render cache lives under ``temps/`` which the user can safely delete
-  to free disk — originals survive intact.
+* What can be made again lives under ``temps/``. (A presentation's slides need
+  PowerPoint to make again, so they are saved with the board all the same.)
 * Stays compatible with v1/v2 boards: when a board has a v2 ``media/``
   folder, this library still loads it through the legacy code paths.
 
@@ -118,6 +110,32 @@ def safe_name(stem: str, max_len: int = 60) -> str:
 # ─────────────────────────────────────────────────────────────────────────────
 # MediaItem  (schema v3)
 # ─────────────────────────────────────────────────────────────────────────────
+def picture_aspect(path: Path) -> float:
+    """Height over width, read from the file's header without decoding it.
+    1.0 when it cannot be told."""
+    try:
+        from ui.util import pdf_pages
+        ref = pdf_pages.split_ref(path)
+        if ref is not None:
+            w, h = pdf_pages.page_size(*ref)
+            return h / w if w > 0 and h > 0 else 1.0
+        from ui.util.image_header import image_size_from_header
+        size = image_size_from_header(str(path))
+        if size is None:
+            if Path(path).suffix.lower() == ".svg":
+                from PySide6.QtSvg import QSvgRenderer
+                s = QSvgRenderer(str(path)).defaultSize()
+            else:
+                from PySide6.QtGui import QImageReader
+                s = QImageReader(str(path)).size()
+            size = (s.width(), s.height())
+        w, h = size
+        return h / w if w > 0 and h > 0 else 1.0
+    except Exception:
+        logger.debug("no size for %s", path, exc_info=True)
+        return 1.0
+
+
 class MediaItem:
     """One entry in the board's media library.
 
@@ -125,9 +143,15 @@ class MediaItem:
       original_relpath  : "imports/<name>.<ext>"
       cache_dir_relpath : "temps/media/<safe_name>"
       preview_count     : number of slides / pages
-      anim_counts       : per-slide click count (PPT only; len == preview_count)
-      cache_format      : "webp" (legacy values "svg"/"raster" still load)
-      step_files        : PPT — list[slide][step] of filenames in cache_dir
+      pdf_relpath       : the PDF its pages or slides are drawn from — the
+                          original itself, or for a presentation the PDF
+                          PowerPoint made of it, in cache_dir
+      cache_format      : "pdf"; or "webp" on an item from before pages were
+                          drawn from the PDF, which has a picture per page,
+                          named in the three lists below, and still works
+      step_files        : PPT — list[slide] of [filename] in cache_dir. More
+                          than one only on a board saved when slides could be
+                          imported with animations; the finished slide is last
       page_files        : PDF — list[page] of filenames in cache_dir
       thumb_files       : list[slide_or_page] of small thumbnail filenames
 
@@ -156,7 +180,7 @@ class MediaItem:
         _ps = kwargs.get("page_size") or (0, 0)
         self.page_size: tuple = (int(_ps[0]) if len(_ps) > 0 else 0,
                                  int(_ps[1]) if len(_ps) > 1 else 0)
-        self.anim_counts:       List[int] = list(kwargs.get("anim_counts", []))
+        self.pdf_relpath:       str       = str(kwargs.get("pdf_relpath", "") or "")
         self.cache_format:      str       = str(kwargs.get("cache_format", "webp"))
         # New v3 explicit lists:
         self.step_files:        List[List[str]] = [list(s) for s in kwargs.get("step_files", [])]
@@ -191,7 +215,7 @@ class MediaItem:
             "preview_count","anim_counts","cache_format","page_size",
             "step_files","page_files","thumb_files","cache_index",
             "size_bytes","imported_at","tags","favorite","schema_version",
-            "render_error",
+            "render_error","pdf_relpath",
         }
         self._extra: dict = {k: v for k, v in kwargs.items() if k not in known}
 
@@ -205,7 +229,6 @@ class MediaItem:
             "cache_dir_relpath":  self.cache_dir_relpath,
             "preview_count":      self.preview_count,
             "page_size":          list(self.page_size),
-            "anim_counts":        list(self.anim_counts),
             "cache_format":       self.cache_format,
             "step_files":         [list(s) for s in self.step_files],
             "page_files":         list(self.page_files),
@@ -215,6 +238,8 @@ class MediaItem:
             "tags":               self.tags,
             "favorite":           self.favorite,
         }
+        if self.pdf_relpath:
+            d["pdf_relpath"] = self.pdf_relpath
         if self.render_error:
             d["render_error"] = self.render_error
         d.update(self._extra)
@@ -239,7 +264,7 @@ RENDER_ERR_FAILED = "failed"
 # MediaLibrary
 # ─────────────────────────────────────────────────────────────────────────────
 class MediaLibrary:
-    """Per-board media library: import → store original → render WEBP cache."""
+    """Per-board media library: the originals, and how to show each one."""
 
     def __init__(self, board_dir: Path):
         self.board_dir: Path = Path(board_dir)
@@ -358,6 +383,15 @@ class MediaLibrary:
             self.load()
 
         rp = relpath.replace("\\", "/")
+        from ui.util.pdf_pages import split_ref
+        ref = split_ref(rp)
+        if ref is not None:
+            for it in self._items:
+                if it.pdf_relpath == ref[0]:
+                    what = "PPT Slide" if it.type == "ppt" else "PDF Page"
+                    return {"title": f"{what} {ref[1] + 1}", "detail": it.name}
+            return {"title": f"PDF Page {ref[1] + 1}",
+                    "detail": ref[0].rsplit("/", 1)[-1]}
         fname = rp.rsplit("/", 1)[-1]
 
         # 1) Direct image background — matches an item's original path.
@@ -396,43 +430,32 @@ class MediaLibrary:
         return {"title": "Custom Background", "detail": fname}
 
     # ── PREVIEW PATH RESOLUTION ─────────────────────────────────────────────
-    def background_anim_info(self, relpath: str):
-        """If `relpath` is a PPT slide render with animation build-steps,
-        return ``{item_id, slide, step, total_steps}`` (0-based slide/step),
-        else ``None``. Used to drive the background animation-step controls."""
-        if not relpath:
-            return None
-        if not self._loaded:
-            self.load()
-        import re
-        rp = relpath.replace("\\", "/")
-        fname = rp.rsplit("/", 1)[-1]
-        m = re.search(r"slide_0*(\d+)_anim_0*(\d+)", fname)
-        if not m:
-            return None
-        slide = int(m.group(1)) - 1     # filenames are 1-based slides
-        step  = int(m.group(2))         # anim steps are 0-based
-        for it in self._items:
-            cdir = (it.cache_dir_relpath or "").replace("\\", "/")
-            if it.type == "ppt" and cdir and rp.startswith(cdir.rstrip("/") + "/"):
-                total = (it.anim_counts[slide] + 1) if 0 <= slide < len(it.anim_counts) else 1
-                return {"item_id": it.id, "slide": slide, "step": step,
-                        "total_steps": total}
-        return None
+    def is_tall(self, item: MediaItem) -> bool:
+        """Is this document taller than it is wide? By its first page."""
+        paths = self.preview_paths(item)
+        return bool(paths) and picture_aspect(paths[0]) > 1.0
+
+    def default_layout(self, item: MediaItem) -> str:
+        """How this media goes on a page unless someone chooses otherwise.
+
+        A landscape deck is the shape of the page: show all of it ("fit"). A
+        portrait document shown whole would be a narrow strip down the
+        middle with writing too small to read, so it takes the page's full
+        width and runs on down it instead ("auto", Fill The Whole Canvas)."""
+        return ("auto" if item.type in ("pdf", "ppt") and self.is_tall(item)
+                else "fit")
 
     def preview_paths(self, item: MediaItem) -> List[Path]:
-        """Per-slide / per-page preview paths used by the Media Manager grid.
-
-        PPT: prefers the small ``thumb_*.webp`` files (RAM-friendly). Falls
-             back to the final-state ``slide_*_anim_*.webp`` if thumbs are
-             missing.
-        PDF: returns the per-page WEBP renders. (No separate thumbs needed —
-             the renders are already only a few hundred KB each.)
-        IMG: returns the original file path.
-        """
+        """What the Media Manager shows for each slide or page: a file, or a
+        page of a PDF (see pdf_pages)."""
         if item.type == "image":
             p = self.absolute_path(item.original_relpath)
             return [p] if p and p.exists() else []
+
+        if item.pdf_relpath:
+            if self._pdf_file(item) is None:
+                return []
+            return [self._pdf_page(item, i) for i in range(item.preview_count)]
 
         cache = self.item_cache_dir(item)
         if not cache or not cache.exists():
@@ -460,24 +483,38 @@ class MediaLibrary:
 
         return []
 
-    def step_path(self, item: MediaItem, slide_idx: int,
-                   step_idx: int) -> Optional[Path]:
-        if item.type != "ppt":
+    def _pdf_file(self, item: MediaItem) -> Optional[Path]:
+        p = self.absolute_path(item.pdf_relpath)
+        return p if p is not None and p.is_file() else None
+
+    def _pdf_page(self, item: MediaItem, i: int) -> Optional[Path]:
+        from ui.util.pdf_pages import page_ref
+        p = self._pdf_file(item)
+        return (Path(page_ref(p, i))
+                if p is not None and 0 <= i < item.preview_count else None)
+
+    def slide_path(self, item: MediaItem, slide_idx: int) -> Optional[Path]:
+        """A slide's picture, complete. The last of its files, which only
+        matters on a deck imported when animations could be: each earlier
+        one is the slide part-way through its clicks."""
+        if item.type == "ppt" and item.pdf_relpath:
+            return self._pdf_page(item, slide_idx)
+        if item.type != "ppt" or not 0 <= slide_idx < len(item.step_files):
             return None
         cache = self.item_cache_dir(item)
-        if not cache or not cache.exists():
+        if not cache:
             return None
-        if 0 <= slide_idx < len(item.step_files):
-            steps = item.step_files[slide_idx]
-            if 0 <= step_idx < len(steps):
-                p = cache / steps[step_idx]
-                if p.exists():
-                    return p
+        for name in reversed(item.step_files[slide_idx]):
+            p = cache / name
+            if p.exists():
+                return p
         return None
 
     def page_path(self, item: MediaItem, page_idx: int) -> Optional[Path]:
         if item.type != "pdf":
             return None
+        if item.pdf_relpath:
+            return self._pdf_page(item, page_idx)
         cache = self.item_cache_dir(item)
         if not cache or not cache.exists():
             return None
@@ -492,12 +529,11 @@ class MediaLibrary:
         self,
         source: Path,
         on_progress: Optional[Callable[[str, float], None]] = None,
-        with_animations: bool = False,
     ) -> Optional[MediaItem]:
-        """Copy original to ``imports/`` and build the WEBP cache.
+        """Copy the original to ``imports/`` and work out its pages.
 
         ``on_progress(message, fraction)`` is forwarded to the renderer so
-        the UI can show real progress through PPT slide/build-step rendering.
+        the UI can show real progress through a long deck.
         """
         if not self._loaded: self.load()
         source = Path(source)
@@ -529,27 +565,27 @@ class MediaLibrary:
         )
 
         # ── Decide cache folder name (human-readable; collision-suffixed) ──
-        cache_stem  = safe_name(Path(original_abs.name).stem)
-        cache_abs   = self._claim_cache_dir(cache_stem)
-        item.cache_dir_relpath = (f"{TEMPS_DIRNAME}/{TEMPS_MEDIA_SUBDIR}/"
-                                   f"{cache_abs.name}")
+        # Only a presentation has anything to put in one: its slides as a PDF.
+        cache_abs = None
+        if kind == "ppt":
+            cache_stem  = safe_name(Path(original_abs.name).stem)
+            cache_abs   = self._claim_cache_dir(cache_stem)
+            item.cache_dir_relpath = (f"{TEMPS_DIRNAME}/{TEMPS_MEDIA_SUBDIR}/"
+                                       f"{cache_abs.name}")
 
-        # ── Build cache ─────────────────────────────────────────────────────
+        # ── Its pages ───────────────────────────────────────────────────────
         if kind == "image":
             item.preview_count = 1
             item.cache_format  = "raster"
             # No render needed — the original IS the visual.
         elif kind == "pdf":
-            self._build_pdf_cache(item, original_abs, cache_abs,
-                                   on_progress=on_progress)
+            self._read_pdf(item, original_abs)
         elif kind == "ppt":
             self._build_ppt_cache(item, original_abs, cache_abs,
-                                   on_progress=on_progress,
-                                   with_animations=with_animations)
+                                   on_progress=on_progress)
 
-        # Recompute size to include the cache footprint (animated PPT imports
-        # generate many more WEBP frames than non-animated, and that has to
-        # show up in the Media Manager). Done BEFORE save() so the persisted
+        # Recompute size to include the cache footprint, so the Media Manager
+        # shows what the media really takes up. Done BEFORE save() so the persisted
         # value matches what the panel will read.
         self.refresh_size_bytes(item)
 
@@ -583,7 +619,6 @@ class MediaLibrary:
     # ── REGENERATION (used when cache was wiped externally) ─────────────────
     def regenerate_cache(self, item_id: str, force: bool = False,
                           on_progress: Optional[Callable[[str, float], None]] = None,
-                          with_animations: bool = False,
                           ) -> bool:
         item = self.get(item_id)
         if item is None:                          return False
@@ -591,21 +626,35 @@ class MediaLibrary:
         original_abs = self.absolute_path(item.original_relpath)
         if not original_abs or not original_abs.exists():
             return False
+        if not force and self._pages_in_hand(item):
+            return True
         cache_abs = self.item_cache_dir(item) or (
             self.cache_root / safe_name(Path(original_abs.name).stem))
         cache_abs.mkdir(parents=True, exist_ok=True)
         item.cache_dir_relpath = self._board_relative(cache_abs)
         if item.type == "pdf":
-            self._build_pdf_cache(item, original_abs, cache_abs,
-                                   on_progress=on_progress, force=force)
+            self._read_pdf(item, original_abs)
+            if item.preview_count:
+                # So that pages already using the old pictures still show.
+                from ui.util.pdf_pages import note_pdf
+                note_pdf(cache_abs, item.pdf_relpath)
         elif item.type == "ppt":
             self._build_ppt_cache(item, original_abs, cache_abs,
-                                   on_progress=on_progress, force=force,
-                                   with_animations=with_animations)
+                                   on_progress=on_progress, force=force)
         # Cache may have grown / shrunk — keep size_bytes truthful.
         self.refresh_size_bytes(item)
         self.save()
         return True
+
+    def _pages_in_hand(self, item: MediaItem) -> bool:
+        """Can every page be shown already, from the PDF or from the pictures
+        an older version made?"""
+        if item.preview_count <= 0:
+            return False
+        if item.pdf_relpath:
+            return self._pdf_file(item) is not None
+        at = self.page_path if item.type == "pdf" else self.slide_path
+        return all(at(item, i) is not None for i in range(item.preview_count))
 
     def ensure_cache(self, item_id: str) -> bool:
         return self.regenerate_cache(item_id, force=False)
@@ -620,14 +669,8 @@ class MediaLibrary:
     # ── Disk footprint accounting ───────────────────────────────────────────
     def _compute_disk_footprint(self, item: "MediaItem") -> int:
         """Total bytes consumed on disk by this media item: the original
-        source file PLUS every cached preview (PDF page WEBPs, PPT slide /
-        animation-build WEBPs, the cache_manifest.json, etc).
-
-        The previous implementation only stored ``source.stat().st_size`` at
-        import time, which made two PPT imports of the same file appear
-        identical even when one was imported WITH animations and had 5–10×
-        more WEBP frames on disk than the other. Walking the cache directory
-        gives the user the truth.
+        source file PLUS whatever is in its cache folder: a presentation's
+        slides as a PDF, or the pictures an older version made.
 
         Returns total bytes; never raises (best-effort).
         """
@@ -656,38 +699,32 @@ class MediaLibrary:
         """
         item.size_bytes = self._compute_disk_footprint(item)
 
-    # ── Cache builders (delegate to ppt_renderer / media_cache) ─────────────
-    def _build_pdf_cache(self, item: MediaItem,
-                          original_abs: Path, cache_abs: Path,
-                          on_progress=None, force: bool = False) -> None:
-        try:
-            from ui.util.media_cache import render_pdf_with_cache
-        except Exception as e:
-            logger.error("media_cache import: %s", e)
-            item.preview_count = 0
-            return
-        try:
-            res = render_pdf_with_cache(original_abs, cache_abs,
-                                         force=force, on_progress=on_progress)
-            item.preview_count = res.page_count
-            item.page_size     = tuple(res.render_size or (0, 0))
-            item.cache_format  = res.format
-            item.page_files    = list(res.page_files)
-            item.thumb_files   = list(res.thumb_files)
-            item.anim_counts   = []
-            item.step_files    = []
-            item.render_error  = "" if item.preview_count else RENDER_ERR_FAILED
-        except Exception as e:
-            logger.error("PDF cache build failed: %s", e)
+    # ── Working out the pages ───────────────────────────────────────────────
+    def _use_pdf(self, item: MediaItem, relpath: str, pages: int) -> None:
+        """From here on, ``item``'s pages are the pages of this PDF."""
+        from ui.util.pdf_pages import page_size
+        w, h = page_size(self.absolute_path(relpath), 0)
+        item.pdf_relpath   = relpath
+        item.preview_count = pages
+        item.page_size     = (int(round(w * 10)), int(round(h * 10)))
+        item.cache_format  = "pdf"
+        item.page_files, item.step_files, item.thumb_files = [], [], []
+        item.render_error  = ""
+
+    def _read_pdf(self, item: MediaItem, original_abs: Path) -> None:
+        from ui.util.pdf_pages import count_pdf_pages
+        n = count_pdf_pages(original_abs)
+        if n:
+            self._use_pdf(item, item.original_relpath, n)
+        else:
             item.preview_count = 0
             item.render_error  = RENDER_ERR_FAILED
 
     def _build_ppt_cache(self, item: MediaItem,
                           original_abs: Path, cache_abs: Path,
-                          on_progress=None, force: bool = False,
-                          with_animations: bool = False) -> None:
+                          on_progress=None, force: bool = False) -> None:
         try:
-            from ui.util.ppt_renderer import (render_ppt_with_build_steps,
+            from ui.util.ppt_renderer import (render_ppt,
                                                 PptRenderError,
                                                 powerpoint_installed)
         except Exception as e:
@@ -703,18 +740,17 @@ class MediaLibrary:
             item.render_error = RENDER_ERR_NO_POWERPOINT
             return
         try:
-            res = render_ppt_with_build_steps(
+            res = render_ppt(
                 original_abs, cache_abs,
-                force=force, with_animations=with_animations,
-                on_progress=on_progress)
-            item.preview_count = res.slide_count
-            item.page_size     = tuple(res.render_size or (0, 0))
-            item.cache_format  = res.format
-            item.anim_counts   = list(res.anim_counts)
-            item.step_files    = [list(s) for s in res.step_files]
-            item.thumb_files   = list(res.thumb_files)
-            item.page_files    = []
-            item.render_error  = "" if item.preview_count else RENDER_ERR_FAILED
+                force=force, on_progress=on_progress)
+            if res.slide_count:
+                from ui.util.pdf_pages import note_pdf
+                rel = f"{item.cache_dir_relpath}/{res.pdf}"
+                self._use_pdf(item, rel, res.slide_count)
+                note_pdf(cache_abs, rel)
+            else:
+                item.preview_count = 0
+                item.render_error  = RENDER_ERR_FAILED
         except PptRenderError as e:
             logger.error("PPT cache build failed: %s", e)
             item.preview_count = 0
@@ -732,7 +768,11 @@ class MediaLibrary:
             return False
         try:
             orig = self.absolute_path(item.original_relpath)
-            if orig and orig.exists(): orig.unlink()
+            if orig and orig.exists():
+                from ui.util.pdf_pages import service
+                if item.pdf_relpath:
+                    service().forget()
+                orig.unlink()
         except Exception as e:
             logger.warning("delete original: %s", e)
         try:

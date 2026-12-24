@@ -16,12 +16,14 @@ What the layout promises, pinned:
 4. DUAL PEN KEEPS EVERY COLOUR.
 5. The back tip can be the brush.
 6. The palette is the shared ink palette: 23 distinct shades + custom.
-7. The Eraser panel is the same family: same width, same tile width.
+7. The Eraser panel is the same family: same width, same look.
 """
 import os
 import sys
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+if os.path.isdir("C:/Windows/Fonts"):       # real widths, not fallback boxes
+    os.environ.setdefault("QT_QPA_FONTDIR", "C:/Windows/Fonts")
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__),
                                                 "..", "..")))
 
@@ -135,7 +137,7 @@ def test_the_eraser_panel_is_the_same_family():
     e.show()
     _app.processEvents()
     assert e.width() == p.width(), (e.width(), p.width())
-    assert e._pixel_btn.width() == p._pen_btn.width()
+    assert e.styleSheet() == p.styleSheet()
 
 
 # ── one size ────────────────────────────────────────────────────────────────
@@ -214,13 +216,13 @@ def _ink_rows(p):
 
 
 def test_the_biggest_highlighter_is_shown_whole():
-    """60 px is drawn 60 px tall — not capped to the strip — and clear of
-    its edges."""
+    """60 px is drawn 60 px thick — not capped to the strip — along a gentle
+    wave, and clear of the strip's edges."""
     p = PenPanel(None, mode="highlighter", highlighter_height=60)
     p.show(); _app.processEvents()
     rows, h, dpr = _ink_rows(p)
     tall = (max(rows) - min(rows) + 1) / dpr
-    assert abs(tall - 60) <= 1.5, "the 60 px highlighter is %.1f px tall" % tall
+    assert tall >= 60, "the 60 px highlighter is %.1f px tall" % tall
     assert min(rows) > 0 and max(rows) < h - 1, "it touches the strip edge"
 
 
@@ -378,6 +380,46 @@ def test_the_default_inks_open_on_a_real_swatch():
     for name in ("pen_color", "highlighter_color", "brush_color",
                  "dual_pen_color", "shape_color"):
         assert getattr(c, name).rgb() in rgbs, "%s is off-palette" % name
+
+
+# ── neat ────────────────────────────────────────────────────────────────────
+
+def test_every_name_shows_whole_and_every_tile_lines_up():
+    from PySide6.QtGui import QFontMetricsF
+    from ui.panels.panel_parts import ToolTile
+    for scroll in (False, True):
+        p = PenPanel(None, mode="dual_pen", stylus_calibrated=True,
+                     eraser_calibrated=True, can_scroll=scroll)
+        p.show()
+        _app.processEvents()
+        for b in p.findChildren(ToolTile):
+            f = b.caption_font()
+            assert QFontMetricsF(f).horizontalAdvance(b.text()) < b.width(), \
+                b.text()
+            assert f.pixelSize() >= 8, "%s is unreadable" % b.text()
+        backs = list(p._bt_btns.values())
+        spans = [_x_span(p, b) + _y_span(p, b) for b in backs]
+        l, r = _x_span(p, p._strip)
+        top, bot = _y_span(p, p._strip)
+        assert min(s[0] for s in spans) == l and max(s[1] for s in spans) == r
+        assert min(s[2] for s in spans) == top and max(s[3] for s in spans) == bot
+        assert len({(s[2], s[3]) for s in spans}) == (2 if scroll else 1)
+
+
+def test_the_marks_are_in_the_middle_of_their_dots():
+    from PySide6.QtGui import QColor
+    from ui.panels.panel_parts import Swatch
+    for mark in ("✓", "+"):
+        b = Swatch()
+        b.setStyleSheet("QPushButton { background: rgb(0,0,0); border: none; }")
+        b.setFixedSize(41, 41)
+        b.set_mark(mark, "rgb(255,255,255)")
+        im = b.grab().toImage()
+        on = [(x, y) for x in range(41) for y in range(41)
+              if QColor(im.pixel(x, y)).lightness() > 128]
+        for k in (0, 1):
+            lo, hi = min(q[k] for q in on), max(q[k] for q in on)
+            assert abs((lo + hi) / 2 - 20) <= 1, (mark, lo, hi)
 
 
 if __name__ == "__main__":

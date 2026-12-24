@@ -15,8 +15,10 @@ from __future__ import annotations
 
 from typing import Optional
 
-from PySide6.QtWidgets import QToolButton, QFrame
-from PySide6.QtGui import QIcon, QPixmap, QPainter, QFont, QColor
+from PySide6.QtWidgets import (QToolButton, QFrame, QStyle, QStylePainter,
+                               QStyleOptionToolButton)
+from PySide6.QtGui import (QIcon, QPixmap, QPainter, QFont, QFontMetrics,
+                           QColor)
 from PySide6.QtCore import (Qt, QSize, QRectF, QPropertyAnimation, QEasingCurve,
                             Property)
 
@@ -99,6 +101,8 @@ class ToolButton(QToolButton):
         self._active = False
         self._ink_color: QColor | None = None
         self._scale = 1.0
+        self._caption, self._caption_px = label, 9
+        self._caption_color = QColor("white")
         self._hover_opacity = 0.0
 
         self.setText(label)
@@ -170,6 +174,7 @@ class ToolButton(QToolButton):
         self._label = label
         self.setText(label)
         self._apply_geometry()
+        self._refresh_style()               # the caption's size is in there
 
     def set_tool_display_icon(self, icon_name: str, label: str,
                               emoji_fallback: Optional[str] = None) -> None:
@@ -185,6 +190,7 @@ class ToolButton(QToolButton):
         self._label = label
         self.setText(label)
         self._apply_geometry()
+        self._refresh_style()               # the caption's size is in there
 
     def apply_theme(self) -> None:
         # Theme changed → re-render the icon so currentColor matches the
@@ -208,9 +214,94 @@ class ToolButton(QToolButton):
         t = theme_mgr.tokens
         return t.tool_caption_active if self._active else t.tool_caption
 
+    def _fit_caption(self, side: int) -> tuple:
+        """(caption, font px) that shows the whole label.
+
+        Qt cuts a caption that is too wide in the middle: "Dou…ow". So a name
+        of two words goes on two lines when that lets it be larger, and
+        whatever it is, the font comes down until it fits."""
+        self.ensurePolished()               # the app's own font family
+        room = side - 2 * max(1, self._s(2)) - 2
+        base = max(8, self._s(9))
+        font = QFont(self.font())
+        font.setBold(True)
+
+        def largest(text: str) -> int:
+            for px in range(base, 4, -1):
+                font.setPixelSize(px)
+                fm = QFontMetrics(font)
+                if all(fm.horizontalAdvance(t) <= room for t in text.split("\n")):
+                    return px
+            return 4
+
+        one = largest(self._label)
+        if one < base and " " in self._label:
+            two = self._label.replace(" ", "\n", 1)
+            px = largest(two)
+            if px > one:
+                return two, px
+        return self._label, one
+
+    #: One line of a two-line caption to the next, in font sizes.
+    _PITCH = 1.12
+
+    def _last_line(self, side: int) -> float:
+        """The middle of the caption's last line. The same on every button
+        whatever its font came down to, so a row of them lines up; a little
+        lower for two lines, which need the room."""
+        if "\n" in self._caption:
+            return side - max(2, self._s(3)) - 1 - 0.62 * self._caption_px
+        return side * 0.80
+
+    def _caption_top(self, side: int) -> float:
+        n = self._caption.count("\n")
+        return (self._last_line(side) - n * self._PITCH * self._caption_px
+                - 0.6 * self._caption_px)
+
+    def paintEvent(self, _event) -> None:
+        """The tile as the stylesheet has it; the icon and caption by hand.
+
+        Left to Qt, the caption gets what height the icon leaves it: enough
+        for most of one line, with the tail of a "g" cut off, and for half of
+        the second."""
+        opt = QStyleOptionToolButton()
+        self.initStyleOption(opt)
+        opt.text, opt.icon = "", QIcon()
+        p = QStylePainter(self)
+        p.drawComplexControl(QStyle.CC_ToolButton, opt)
+        side = self.height()
+        size = self.iconSize()
+        top = self._caption_top(side)
+        # Midway between the tile's top edge and the caption.
+        y = max(1.0, (top + self._s(3) - size.height()) / 2.0)
+        self.icon().paint(p, int(round((self.width() - size.width()) / 2.0)),
+                          int(round(y)), size.width(), size.height(),
+                          Qt.AlignCenter,
+                          QIcon.Normal if self.isEnabled() else QIcon.Disabled)
+        lit = self.isEnabled() and (self.isDown() or self.underMouse())
+        p.setPen(theme_mgr.qcolor(theme_mgr.tokens.text_primary)
+                 if lit and not self.isChecked() else self._caption_color)
+        font = QFont(self.font())
+        font.setBold(True)
+        font.setPixelSize(self._caption_px)
+        p.setFont(font)
+        lines = self._caption.split("\n")
+        pitch = self._PITCH * self._caption_px
+        for i, line in enumerate(lines):
+            mid = self._last_line(side) - (len(lines) - 1 - i) * pitch
+            p.drawText(QRectF(0, mid - side, self.width(), 2 * side),
+                       int(Qt.AlignCenter), line)
+
     def _apply_geometry(self) -> None:
         side = self._s(64)
-        icon_sz = max(24, min(40, self._s(34)))
+        self._caption, self._caption_px = self._fit_caption(side)
+        caption = self._caption
+        # Never more than the button has room for beside its caption: a floor
+        # of 24 px pushed the word down onto the ink bar on a small toolbar.
+        icon_sz = max(16, min(40, self._s(34)))
+        if "\n" in caption:                 # the second line's room
+            icon_sz = min(icon_sz, max(12, int(
+                self._caption_top(side) - 2 * self._s(4))))
         self.setFixedSize(side, side)
 
         color = self._icon_color()
@@ -228,7 +319,7 @@ class ToolButton(QToolButton):
 
         f = self.font()
         f.setBold(True)
-        f.setPixelSize(max(8, self._s(9)))
+        f.setPixelSize(self._caption_px)
         self.setFont(f)
 
     # ---- style ----
@@ -268,9 +359,10 @@ class ToolButton(QToolButton):
                 label_color = ink_css
                 active_border = ink_css
 
+        self._caption_color = theme_mgr.qcolor(label_color)
         radius = s(13)
         border_w = max(1, s(2))
-        ink_w = max(3, s(3))
+        ink_w = max(2, s(3))
         pad_top = s(4)
         pad_bot = s(2)
 
@@ -301,7 +393,7 @@ class ToolButton(QToolButton):
         self.setStyleSheet(f"""
             QToolButton {{
                 color: {label_color};
-                font-size: {max(8, s(9))}px;
+                font-size: {self._caption_px}px;
                 font-weight: bold;
                 border-radius: {radius}px;
                 background: {normal_bg};

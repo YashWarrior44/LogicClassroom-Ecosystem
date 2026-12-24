@@ -1,9 +1,10 @@
 """
 brush_ink.py — what a brush stroke IS, in one place.
 
-The brush pen draws the same chisel ribbon as the highlighter, with two
-differences: it is fully opaque, and its nib is TILTED, so a stroke swells
-and thins with its direction the way a broad-nib calligraphy pen does.
+The brush pen draws a chisel ribbon: fully opaque, its nib TILTED, so that a
+stroke swells and thins with its direction the way a broad-nib calligraphy pen
+does. Highlighters used to be the same ribbon, upright and see-through, and on
+older boards still are; one drawn now is a thick FreehandStroke.
 
 HOW A BRUSH STROKE IS STORED
 ============================
@@ -22,9 +23,9 @@ it.
 HighlighterStroke is already exactly the right shape for this: a point list
 plus a nib ``height``, rendered as a swept chisel ribbon. The ONLY thing a
 brush adds is "draw it opaque, and tilt the nib". Opacity is already a stored,
-round-tripping field, and the highlighter's is a hard-coded 75/255 with no
-setter and no UI anywhere in the app — so "fully opaque" is a value the
-highlighter can never produce, and it identifies a brush stroke exactly.
+round-tripping field, and every highlighter ever saved this way is 75/255 —
+so "fully opaque" is a value no highlighter has, and it identifies a brush
+stroke exactly.
 
 The nib angle is a constant rather than per-stroke data. Storing it would mean
 finding a spare field, and there isn't an honest one: ``stroke_width`` looks
@@ -33,14 +34,8 @@ ever saved would come back claiming a 3-degree tilt.
 
 WHAT WOULD BREAK THIS
 =====================
-Giving the highlighter a user-adjustable opacity. If a highlighter can be set
-to fully opaque, it becomes indistinguishable from a brush and old boards
-would start rendering highlighter strokes tilted.
-
-That is a plausible feature to want, so it is pinned by a test rather than
-left to whoever reads this next: ``test_brush.py`` asserts the highlighter's
-alpha stays below the opaque threshold. If that test fails, the fix is not to
-loosen the threshold — it is to add a real BrushStroke type to the engine.
+Committing anything but a brush stroke as an opaque HighlighterStroke. A
+highlighter is a FreehandStroke now, so it may have any opacity it likes.
 """
 
 from __future__ import annotations

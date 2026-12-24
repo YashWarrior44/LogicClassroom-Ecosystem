@@ -1006,22 +1006,158 @@ def _scrollable(pages=6):
     return c, ih
 
 
-def test_the_scroll_bar_sits_on_the_right_wall_and_spans_the_window():
-    c, _ = _scrollable()
-    g = c._vbar.geometry()
-    assert g.right() >= c.width() - 1, "the bar is not against the right wall"
-    assert g.top() == 0 and g.height() == c.height(), "the bar is not full height"
+def test_the_list_opens_with_one_whole_page_in_view():
+    """Under its label, above the toolbar and clear of the scroll handle:
+    nothing for a teacher to zoom."""
+    c, _ = _board()
+    c.show()
+    for size in ((1920, 1080), (1366, 768), (1000, 1000)):
+        c.resize(*size)
+        _app.processEvents()
+        c.set_bottom_inset(86)
+        c.set_canvas_style("one_page")
+        c.set_canvas_style("scroll_list")
+        r = c.page_rect_on_screen(0)
+        assert r.top() >= 20, "no room for the label"
+        assert r.bottom() <= size[1] - 86 + 1, "it runs under the toolbar"
+        assert r.right() <= size[0] - c._vbar.width(), "under the handle"
+        slack = min(size[1] - 86 - r.bottom(), r.left() - c._LIST_MARGIN)
+        assert slack <= 2, "it could be bigger: %s in %s" % (r, size)
 
 
-def test_the_scroll_bar_appears_only_when_there_is_something_to_scroll():
-    """A full-height track with a full-height handle tells the user nothing and
-    covers a strip of board they could otherwise draw on."""
+def test_the_fit_follows_the_window_until_somebody_zooms():
+    c, _ = _board()
+    c.show()
+    c.resize(1600, 900)
+    c.set_canvas_style("scroll_list")
+    c.goto_page(2)
+    big = c.list_scale
+    c.resize(1200, 700)
+    _app.processEvents()
+    assert c.list_scale < big and c.current_page == 2
+    c.zoom_list_at(1.4)
+    mine = c.list_scale
+    c.resize(1500, 850)
+    _app.processEvents()
+    assert c.list_scale == mine, "it undid somebody's own zoom"
+    c.fit_list(again=True)
+    assert c.list_scale != mine
+
+
+def test_the_scroll_handle_is_one_size_on_the_right_wall():
+    """However long the board. A scroll bar's handle shrinks as pages are
+    added, until there is nothing to hold."""
+    sizes = set()
+    for pages in (6, 60):
+        c, _ = _scrollable(pages=pages)
+        g = c._vbar.geometry()
+        assert g.right() == c.width() - 1, "not against the right wall"
+        assert g.width() >= 40 and g.height() >= 60, "too small for a finger"
+        sizes.add((g.width(), g.height()))
+    assert len(sizes) == 1, sizes
+
+
+def test_the_handle_travels_from_the_top_to_just_above_the_toolbar():
     c, _ = _scrollable()
-    assert c._max_scroll() > 0 and c._vbar.isVisible(), "no bar to scroll with"
+    c.set_bottom_inset(120)
+    top = c._vbar.y()
+    c.scroll_by(c._max_scroll())
+    assert top < 40
+    assert c._vbar.geometry().bottom() < c.height() - 120 + 1, "under the toolbar"
+    assert c._vbar.geometry().bottom() > c.height() - 120 - 40
+
+
+def test_the_handle_hides_when_there_is_nothing_to_scroll():
+    """It could do nothing, and would cover board they could write on."""
+    c, _ = _scrollable()
+    assert c._max_scroll() > 0 and c._vbar.isVisible(), "nothing to scroll with"
     c.set_list_scale(c._LIST_SCALE_MIN)    # the whole board fits
     _app.processEvents()
     assert c._max_scroll() == 0.0
-    assert not c._vbar.isVisible(), "the bar stayed up with nothing to scroll"
+    assert not c._vbar.isVisible(), "it stayed up with nothing to scroll"
+
+
+def _touch_handle(c, dy, steps=8, start=None):
+    """A real finger, through Qt's own delivery: down on the handle, along by
+    ``dy``, and up."""
+    from PySide6.QtTest import QTest
+    from PySide6.QtCore import QPoint
+    global _finger
+    try:
+        _finger
+    except NameError:
+        _finger = QTest.createTouchDevice()
+    at = start or c._vbar.geometry().center()
+    QTest.touchEvent(c, _finger).press(0, at, c).commit()
+    for k in range(1, steps + 1):
+        QTest.touchEvent(c, _finger).move(
+            0, at + QPoint(0, round(dy * k / steps)), c).commit()
+        _app.processEvents()
+    QTest.touchEvent(c, _finger).release(0, at + QPoint(0, dy), c).commit()
+    _app.processEvents()
+
+
+def _ink_on(c):
+    return sum(c.scene_at(i).object_count for i in range(c.page_count))
+
+
+def test_a_finger_drags_the_handle_and_never_draws():
+    """The canvas takes touch for writing, and gets any touch its children do
+    not want."""
+    c, _ = _scrollable(pages=25)
+    ink = _ink_on(c)
+    y0 = c._vbar.y()
+    _touch_handle(c, 200)
+    assert abs(c._vbar.y() - y0 - 200) <= 2, "it did not stay under the finger"
+    assert c._scroll_y > 0
+    _touch_handle(c, 5000)
+    assert abs(c._scroll_y - c._max_scroll()) < 2, "it does not reach the end"
+    assert c.current_page == c.page_at_viewport_center() > 15
+    _touch_handle(c, -5000)
+    assert c._scroll_y == 0
+    assert c.current_page == c.page_at_viewport_center() < 5
+    assert _ink_on(c) == ink, "it drew on the board"
+    assert not c._vbar.isSliderDown()
+
+
+def test_a_pen_on_the_handle_never_draws():
+    from PySide6.QtCore import QEvent, QPointF
+    from PySide6.QtWidgets import QWidget
+
+    class Tablet:
+        def __init__(self, kind, y): self.k, self.y, self.taken = kind, y, False
+        def type(self): return self.k
+        def position(self): return QPointF(10, self.y)
+        def accept(self): self.taken = True
+    c, _ = _scrollable(pages=25)
+    e = [Tablet(QEvent.TabletPress, 30), Tablet(QEvent.TabletMove, 130),
+         Tablet(QEvent.TabletRelease, 30)]
+    for x in e:
+        c._vbar.tabletEvent(x)
+    assert all(x.taken for x in e), "left for the canvas to write with"
+    assert c._scroll_y > 0
+    del QWidget
+
+
+def test_tapping_an_arrow_moves_a_screen_that_way():
+    from PySide6.QtCore import QPoint
+    c, _ = _scrollable(pages=25)
+
+    def tap(part):
+        g = c._vbar.geometry()
+        _touch_handle(c, 0, 1, QPoint(g.center().x(),
+                                      g.y() + int(g.height() * part)))
+        for _ in range(400):
+            _app.processEvents()
+            if c._glide is None:
+                break
+            time.sleep(0.005)
+    tap(0.8)
+    down = c._scroll_y
+    assert 0.5 * c.height() < down < c.height(), down
+    assert c.current_page == c.page_at_viewport_center()
+    tap(0.2)
+    assert c._scroll_y == 0
 
 
 def test_dragging_the_scroll_bar_scrolls_the_list():
@@ -1605,14 +1741,16 @@ def test_adding_a_page_repaints_the_list():
 
 def test_touching_a_different_sheet_repaints_the_highlight():
     """The current sheet carries an accent border — the only clue about where
-    ink will go. Without invalidating, it stayed on the page you left."""
+    ink will go. It is drawn over the pages, so it moves without any page
+    being drawn again."""
     c, _ = _board()
     c.set_canvas_style("scroll_list"); c.set_list_scale(0.30)
-    c.grab(); c._cache_dirty = False
+    before = c.grab().toImage(); drawn = c._bands.renders
     r = c.page_rect_on_screen(2)
     c.focus_page_at(QPointF(r.center()))
     assert c.current_page == 2
-    assert c._cache_dirty, "the current-sheet highlight would not have moved"
+    assert c.grab().toImage() != before, "the highlight did not move"
+    assert c._bands.renders == drawn, "moving it redrew the pages"
     # …and re-touching the SAME sheet must not force a needless repaint.
     c.grab(); c._cache_dirty = False
     c.focus_page_at(QPointF(r.center().x() + 5, r.center().y() + 5))
@@ -1813,7 +1951,7 @@ def test_a_tall_background_gets_a_tall_sheet():
     tall_h = c.page_layout()[1][1].height()
     assert tall_h > plain_h * 2, \
         f"the tall page's sheet is {tall_h}, barely more than {plain_h}"
-    _pm, dest = c._bg_image_layout(c.scene_at(1))
+    dest = c._bg_dest_rect(c.scene_at(1))
     assert abs(tall_h - dest.bottom() * c.list_scale) < 2, \
         "the sheet doesn't cover the whole background"
 

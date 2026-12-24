@@ -189,24 +189,16 @@ def test_an_empty_stroke_is_harmless():
 
 # ── how a brush stroke is stored ────────────────────────────────────────────
 
-def test_the_highlighter_is_never_opaque():
-    """THE invariant the storage scheme rests on.
-
-    A brush stroke is recognised on the way back in by being a fully opaque
-    highlighter stroke. Give the highlighter a user-settable opacity and that
-    stops being true — old boards would render their highlighters tilted and
-    solid. If this fails, add a BrushStroke type to the engine rather than
-    moving the threshold.
-    """
-    import inspect
-    from ui.canvas import canvas_widget
-    src = inspect.getsource(canvas_widget)
-    assert "self._highlighter_alpha = 75" in src, \
-        "the highlighter's alpha moved — check it still cannot reach opaque"
-    assert "def set_highlighter_alpha" not in src, \
-        ("the highlighter gained an opacity setter, which collides with how "
-         "brush strokes are identified — see ui/canvas/brush_ink.py")
-    assert 75 / 255.0 < OPAQUE_THRESHOLD
+def test_a_highlighter_is_a_thick_see_through_pen_stroke():
+    """Not a chisel any more: the pen's own stroke, so that it is drawn,
+    moved and erased by the same code. And never mistaken for a brush stroke,
+    which is a chisel stroke that is opaque."""
+    win, _tmp = _board_window()
+    win._canvas.set_highlighter_height(40.0)
+    _draw(win, "highlighter", [(100 + 6 * i, 200) for i in range(50)])
+    o = win._canvas.current_scene().object_at(0)
+    assert o.type_name == "freehand"
+    assert o.stroke_width == 40.0 and abs(o.opacity - 0.4) < 0.01
 
 
 def test_an_opaque_chisel_stroke_is_a_brush():
@@ -304,8 +296,8 @@ def test_a_brush_stroke_survives_save_and_reload():
     objs = list(win2._canvas.current_scene().all_objects())
     brushes = [o for o in objs if o.type_name == "highlighter"
                and is_brush_stroke(o)]
-    marks = [o for o in objs if o.type_name == "highlighter"
-             and not is_brush_stroke(o)]
+    marks = [o for o in objs if o.type_name == "freehand"
+             and abs(o.opacity - 0.4) < 0.01]
     assert len(brushes) == 1, "the brush stroke did not come back as a brush"
     assert len(marks) == 1, "the highlighter came back as something else"
 
@@ -318,7 +310,7 @@ def test_the_panel_offers_the_brush():
     assert "Brush" in tiles, tiles
     assert p._slider.minimum() >= 5 and p._slider.maximum() <= 80, \
         "the brush slider covers highlighter-sized nibs; it is a writing tool"
-    assert "nib" in p._value_label.text()
+    assert p._value_label.text().endswith(" px")
     p.close()
 
 
@@ -404,17 +396,40 @@ def test_the_panel_offers_four_tiles_without_growing():
     p.close()
 
 
-def test_erasing_a_brush_stroke_uses_the_tilted_outline():
-    """The eraser computed a chisel outline with an UPRIGHT nib whatever the
-    stroke was, so for a brush it measured coverage against a shape the
-    renderer never painted and cut in the wrong place."""
-    import inspect
-    from ui.canvas import input_handler
-    src = inspect.getsource(input_handler._InputHandler._runs_for)         if hasattr(input_handler, "_InputHandler") else ""
-    if not src:
-        # Class name differs; fall back to the module.
-        src = inspect.getsource(input_handler)
-    assert "nib_angle_for" in src,         "the erase outline no longer accounts for the nib angle"
+def test_the_eraser_reaches_ink_beside_the_centreline():
+    """A tilted nib sticks out sideways as far as it does up and down. The
+    engine's box allows only for up and down, and by that box the eraser
+    passed straight over the end of a stroke and left it."""
+    for erase in ("pixel", "object"):
+        win, _tmp = _board_window()
+        c, ih = win._canvas, win._input_handler
+        c.set_brush_height(60.0)
+        _draw(win, "brush", [(300, 200 + 4 * i) for i in range(40)])
+        o = c.current_scene().object_at(0)
+        x = o.bounding_box().max_pt.x + 14        # ink, but outside that box
+        c.set_eraser_size(12)
+        spot = QPointF(x, 185.0)
+        assert c.ink_touched(o, spot.x(), spot.y(), 2.0), "no ink there"
+        if erase == "pixel":
+            ih._pixel_eraser_extend(spot, first=True)
+            assert c.erase_region_for(o).hit, "the eraser took nothing"
+            ih._commit_pixel_erase()
+            assert c.current_scene().object_at(0).type_name == "polygon"
+        else:
+            ih._do_erase_at(spot)
+            assert c.current_scene().object_count == 0
+
+
+def test_the_object_eraser_spares_a_brush_stroke_it_did_not_touch():
+    """The nib is thin the other way. The engine took it to be as wide in
+    every direction, and near was enough to lose the whole stroke."""
+    win, _tmp = _board_window()
+    c = win._canvas
+    c.set_brush_height(60.0)
+    _draw(win, "brush", [(200 + 4 * i, 400 - 4 * i) for i in range(40)])
+    c.set_eraser_size(12)
+    win._input_handler._do_erase_at(QPointF(290.0, 330.0))
+    assert c.current_scene().object_count == 1
 
 
 # ── the paths that only run in the real app ────────────────────────────────
@@ -459,19 +474,17 @@ def test_the_pixel_eraser_splits_a_brush_stroke_in_two():
     win, _tmp = _board_window()
     after = _erase_across_middle(win, "brush", 26.0)
     assert len(after) == 2, f"{len(after)} fragment(s) after the rub"
-    left, right = sorted(after, key=lambda o: min(p[0] for p in o.points()))
-    assert max(p[0] for p in left.points()) < min(p[0] for p in right.points())
+    a, b = sorted((o.bounding_box() for o in after), key=lambda q: q.min_pt.x)
+    assert a.max_pt.x < b.min_pt.x
 
 
-def test_erasing_leaves_the_fragments_still_brush_strokes():
-    """The split rebuilds objects. If height or opacity were dropped the
-    surviving pieces would come back as a different tool — which is exactly
-    what "erasing changes the shape" looked like."""
+def test_the_fragments_keep_the_colour_and_solidity():
     win, _tmp = _board_window()
-    after = _erase_across_middle(win, "brush", 26.0)
-    for o in after:
-        assert o.height == 26.0, f"height became {o.height}"
-        assert is_brush_stroke(o), "a fragment stopped being a brush stroke"
+    want = win._canvas.brush_color
+    for o in _erase_across_middle(win, "brush", 26.0):
+        c = o.fill_color if o.type_name == "polygon" else o.stroke_color
+        assert (c.r, c.g, c.b) == (want.red(), want.green(), want.blue())
+        assert o.opacity >= OPAQUE_THRESHOLD
 
 
 def test_erasing_a_highlighter_still_works_too():
@@ -479,8 +492,7 @@ def test_erasing_a_highlighter_still_works_too():
     after = _erase_across_middle(win, "highlighter", 35.0)
     assert len(after) == 2
     for o in after:
-        assert o.height == 35.0
-        assert not is_brush_stroke(o), "a highlighter fragment turned opaque"
+        assert abs(o.opacity - 0.4) < 0.01, "a fragment is not see-through"
 
 
 def _live_stroke(win, tool, height, n=140):
@@ -523,14 +535,15 @@ def test_the_live_preview_bakes_a_long_chisel_stroke_without_dying():
     assert ink > 200, f"the live preview painted almost nothing ({ink} samples)"
 
 
-def test_the_live_highlighter_preview_stays_upright():
+def test_the_live_highlighter_is_drawn_as_the_pen_is():
     win, _tmp = _board_window()
     win.resize(900, 500)
     win.show()
     _app.processEvents()
     _live_stroke(win, "highlighter", 34.0)
-    assert win._canvas._live_is_chisel is True
-    assert win._canvas._live_nib_angle == 0.0,         "the highlighter's live preview picked up the brush tilt"
+    assert win._canvas._live_is_chisel is False
+    _col, width, op = win._canvas._live_stroke_pen()
+    assert width == win._canvas.highlighter_height and abs(op - 0.4) < 0.01
 
 
 def test_the_live_preview_and_the_committed_stroke_agree():

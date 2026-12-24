@@ -335,25 +335,12 @@ class SelectionMenu(QWidget):
             self._layout.addWidget(col_btn)
             self._buttons["colors"] = col_btn
 
-        # PPT prev / next — only if a ppt object is selected. These step
-        # through cached animation states (then slides). The step counter
-        # label appears only when the current slide has multiple steps.
+        # PPT prev / next slide — only if a ppt object is selected.
         if "ppt" in selected_types:
             prev_btn = _SelectionTile(icon_svg="prev.svg", label="Prev")
             prev_btn.clicked.connect(self._fire_prev)
             self._layout.addWidget(prev_btn)
             self._buttons["prev"] = prev_btn
-
-            t2 = theme_mgr.tokens
-            self._anim_label = QLabel("")
-            self._anim_label.setAlignment(Qt.AlignCenter)
-            self._anim_label.setStyleSheet(
-                f"color: {t2.text_secondary}; font-size: {UiScale.px(11)}px; "
-                f"font-weight: 700; background: transparent; border: none; "
-                f"padding: 0 {UiScale.px(4)}px;")
-            self._anim_label.hide()
-            self._layout.addWidget(self._anim_label)
-            self._buttons["anim_label"] = self._anim_label
 
             next_btn = _SelectionTile(icon_svg="next.svg", label="Next")
             next_btn.clicked.connect(self._fire_next)
@@ -376,20 +363,6 @@ class SelectionMenu(QWidget):
             w.show()
 
         self._layout.activate()
-        self.adjustSize()
-
-    def set_anim_step(self, current_one_based: int, total: int) -> None:
-        """Show 'Animation Step: X / Y' when the current slide has multiple
-        cached states; hide it otherwise. Called by the main window after each
-        navigation and whenever the selection changes."""
-        lbl = self._buttons.get("anim_label")
-        if lbl is None:
-            return
-        if total > 1:
-            lbl.setText(f"Animation Step: {current_one_based} / {total}")
-            lbl.show()
-        else:
-            lbl.hide()
         self.adjustSize()
 
     # ── callbacks ───────────────────────────────────────────────────────

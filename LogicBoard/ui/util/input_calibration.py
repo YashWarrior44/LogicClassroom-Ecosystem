@@ -109,11 +109,17 @@ def summarize(values: Sequence[float], n_std: float = 2.0) -> dict:
 SOURCE_TOUCH  = "touch"
 SOURCE_TABLET = "tablet"
 SOURCE_MOUSE  = "mouse"
+# A pen event from the digitizer's ERASER, as opposed to its pen tip. Its own
+# family because it is its own identity: some boards' frames measure a big
+# contact, decide it is the pen's blunt end, and send a resting palm this
+# way. Filed under "tablet" it was indistinguishable from the pen tip, so
+# the palm could not be calibrated at all — and once touching, it drew.
+SOURCE_PEN_ERASER = "tablet_eraser"
 
 # Families that carry no contact-geometry at all. A profile captured from one
 # of these is identified by its SOURCE alone; its area is meaningless and is
 # deliberately stored as 0 rather than fabricated.
-SOURCELESS_GEOMETRY = (SOURCE_TABLET, SOURCE_MOUSE)
+SOURCELESS_GEOMETRY = (SOURCE_TABLET, SOURCE_PEN_ERASER, SOURCE_MOUSE)
 
 
 def sources_of(samples: Sequence["TouchSample"]) -> List[str]:
@@ -245,6 +251,10 @@ class PalmProfile:
         prof = cls.from_samples(areas, ratios)
         prof.source = source
         prof.samples = len(areas)
+        if not areas and source == SOURCE_PEN_ERASER:
+            # No size, and none needed: the hardware names this contact.
+            prof.calibrated = bool(samples)
+            prof.samples = len(samples)
         return prof
 
     @classmethod
@@ -341,9 +351,6 @@ class InputCalibration:
         # Auto-save settings live in the same file so there's ONE settings.json.
         self.autosave_enabled: bool = True
         self.autosave_interval_min: int = 5
-        # PPT import: render with per-click animation build states (slow,
-        # experimental) vs one flat image per slide (default).
-        self.ppt_animations: bool = False
         # ---- Canvas presentation -------------------------------------
         # How the board is laid out on screen. "one_page" is the original
         # behaviour and stays the default; "scroll_list" stacks every page
@@ -454,7 +461,6 @@ class InputCalibration:
             self.autosave_interval_min = int(interval_min)
         self.save()
 
-    # ---- PPT animation import toggle ----
     def set_canvas_style(self, style: str) -> None:
         """Persist the canvas layout. Unknown values fall back to one-page
         rather than leaving the canvas in a mode nothing renders."""
@@ -477,10 +483,6 @@ class InputCalibration:
             self.zoom_sensitivity = value
             self.save()
 
-    def set_ppt_animations(self, enabled: bool) -> None:
-        self.ppt_animations = bool(enabled)
-        self.save()
-
     # ---- Mouse-as-front-tip fallback ----
     def set_mouse_is_stylus_front(self, enabled: bool) -> None:
         """Treat a plain left click as the stylus FRONT tip.
@@ -491,6 +493,13 @@ class InputCalibration:
         """
         self.mouse_is_stylus_front = bool(enabled)
         self.save()
+
+    @property
+    def palm_is_pen_eraser(self) -> bool:
+        """This board sends a resting palm as the pen's eraser end, and that
+        is what the palm was calibrated as."""
+        return (self.palm_profile.calibrated
+                and self.palm_profile.source == SOURCE_PEN_ERASER)
 
     # ---- Classification thresholds (derived, never hardcoded) ----
     @property
@@ -609,7 +618,7 @@ class InputCalibration:
         changed = False
         if front in VALID:
             self.dual_pen_front = front; changed = True
-        if back in VALID:
+        if back in VALID | {"scroll"}:      # the back tip's alone
             self.dual_pen_back = back; changed = True
         if changed:
             self.save()
@@ -635,7 +644,6 @@ class InputCalibration:
             "palm_profile":   self.palm_profile.to_dict(),
             "autosave_enabled":      self.autosave_enabled,
             "autosave_interval_min": self.autosave_interval_min,
-            "ppt_animations":        self.ppt_animations,
             "canvas_style":          self.canvas_style,
             "zoom_sensitivity":      self.zoom_sensitivity,
             "dual_pen_front":        self.dual_pen_front,
@@ -668,7 +676,6 @@ class InputCalibration:
         except (TypeError, ValueError):
             iv = 5
         self.autosave_interval_min = iv if iv in (1, 5, 10) else 5
-        self.ppt_animations = bool(data.get("ppt_animations", False))
         cs = data.get("canvas_style", CANVAS_STYLE_ONE_PAGE)
         self.canvas_style = cs if cs in VALID_CANVAS_STYLES else CANVAS_STYLE_ONE_PAGE
         try:
@@ -692,7 +699,7 @@ class InputCalibration:
         f = data.get("dual_pen_front", "pen")
         b = data.get("dual_pen_back",  "select")
         self.dual_pen_front = f if f in VALID_TIP else "pen"
-        self.dual_pen_back  = b if b in VALID_TIP else "select"
+        self.dual_pen_back  = b if b in VALID_TIP | {"scroll"} else "select"
         # Eraser sizes — same clamp as the canvas setter (5..500). Bad JSON
         # values (None, strings, etc.) fall back to the safe default 50.
         def _clamp_eraser(v):
